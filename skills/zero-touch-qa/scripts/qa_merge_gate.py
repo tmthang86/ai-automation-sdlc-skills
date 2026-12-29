@@ -62,14 +62,16 @@ FINDING_REQUIRED_KEYS = frozenset(
 DEFAULT_FAIL_SEVERITIES: Tuple[str, ...] = ("P0", "P1", "P2")
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "for", "in", "!", "{", "}"})
-CMD_WRAPPERS = frozenset({"env", "command", "sudo", "nohup", "time", "exec", "nice", "timeout", "xargs"})
+CMD_WRAPPERS = frozenset({"env", "command", "sudo", "nohup", "time", "exec", "nice", "timeout", "xargs", "stdbuf"})
 SUBSHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 _GH_API_MERGE_RE = re.compile(r"(?:^|/)(?:pulls/[^/?]+/merge|merges)(?:$|\?)")
-_RAW_MERGE_HINT_RE = re.compile(r"\b(merge|mergePullRequest)\b|/merges\b|/merge\b")
+_RAW_MERGE_HINT_RE = re.compile(r"\b(merge|pull|mergePullRequest)\b|/merges\b|/merge\b")
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _GIT_MERGE_ARG_OPTS = frozenset({"-m", "-F", "-s", "-X", "--strategy", "--strategy-option", "--into-name", "--cleanup"})
-_GIT_CHECKOUT_ARG_OPTS = frozenset({"-b", "-B", "--orphan", "-U", "--unified", "--conflict", "--pathspec-from-file"})
-_GIT_SWITCH_ARG_OPTS = frozenset({"-c", "-C", "--orphan", "--conflict"})
+_GIT_STATE_SUBCMDS = frozenset(
+    {"checkout", "switch", "reset", "symbolic-ref", "worktree", "fetch", "pull", "commit", "branch", "update-ref"}
+)
 
 
 def _git_out(repo_root: Path, args: List[str]) -> str:
@@ -222,9 +224,8 @@ def _preprocess_shell_cmd(cmd: str) -> Tuple[str, List[str], bool]:
             i += 1
             continue
 
-        # Executable $(...) command substitution (active unquoted AND inside double quotes!)
-        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
-            # Skip arithmetic $(( ... )) only if matching )) — still safe to inspect inner text!
+        # Executable $(...) or process substitution <(...) / >(...)
+        if (ch == "$" or (not in_double and ch in ("<", ">"))) and i + 1 < n and cmd[i + 1] == "(":
             depth = 1
             j = i + 2
             sub_s = False
@@ -251,7 +252,7 @@ def _preprocess_shell_cmd(cmd: str) -> Tuple[str, List[str], bool]:
                         depth -= 1
                 j += 1
             if depth != 0:
-                return "", embedded, False  # Unclosed $(...) -> fail closed!
+                return "", embedded, False  # Unclosed $(...) / <(...) -> fail closed!
             inner = cmd[i + 2 : j - 1]
             if inner.strip():
                 embedded.append(inner)
@@ -324,8 +325,8 @@ def _preprocess_shell_cmd(cmd: str) -> Tuple[str, List[str], bool]:
     return "".join(out), embedded, True
 
 
-def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool]:
-    """Tokenize preprocessed shell command, splitting on separators and stripping redirections."""
+def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool, bool]:
+    """Tokenize preprocessed shell command; returns (segments, ok, saw_subshell_parens)."""
     try:
         lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|()<>\n")
         lexer.commenters = ""
@@ -333,16 +334,19 @@ def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool]:
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
-        return [], False
+        return [], False, False
 
     segments: List[List[str]] = []
     cur: List[str] = []
+    saw_subshell = False
     i = 0
     n = len(tokens)
     while i < n:
         tok = tokens[i]
         # Pure command separator (no `<` or `>`)
         if tok and set(tok) <= set(";&|()\n"):
+            if "(" in tok or ")" in tok:
+                saw_subshell = True
             if cur:
                 segments.append(cur)
                 cur = []
@@ -352,6 +356,12 @@ def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool]:
         if tok and set(tok) <= set("<>&") and ("<" in tok or ">" in tok):
             if cur and cur[-1].isdigit():
                 cur.pop()
+            # Keep herestring `<<<` payload visible on shell binaries (`bash <<< "git merge X"`)
+            if tok == "<<<" and i + 1 < n:
+                cur.append("__HERESTRING__")
+                cur.append(tokens[i + 1])
+                i += 2
+                continue
             # Skip the redirect target token if present and not itself a separator
             if i + 1 < n and not (set(tokens[i + 1]) <= set(";&|()\n")):
                 i += 2
@@ -362,7 +372,7 @@ def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool]:
         i += 1
     if cur:
         segments.append(cur)
-    return segments, True
+    return segments, True, saw_subshell
 
 
 def _unwrap_segment(seg: List[str]) -> List[str]:
@@ -397,12 +407,33 @@ def _unwrap_segment(seg: List[str]) -> List[str]:
                     flag = out.pop(0)
                     if flag in ("-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-J", "-R") and out:
                         out.pop(0)
+            elif wrapper == "stdbuf":
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if flag in ("-i", "-o", "-e") and out:
+                        out.pop(0)
+            elif wrapper == "exec":
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if flag == "-a" and out:
+                        out.pop(0)
+            elif wrapper == "env":
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if flag in ("-u", "-C") and out:
+                        out.pop(0)
+                    elif flag == "-S" and out:
+                        raw_s = out.pop(0)
+                        try:
+                            out = shlex.split(raw_s) + out
+                        except ValueError:
+                            out = [raw_s] + out
+                while out and "=" in out[0] and not out[0].startswith("-"):
+                    out.pop(0)
             else:
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
-                    if wrapper == "env" and flag in ("-u", "-C") and out:
-                        out.pop(0)
-                    elif wrapper == "sudo" and flag in ("-u", "-g", "-C") and out:
+                    if wrapper == "sudo" and flag in ("-u", "-g", "-C") and out:
                         out.pop(0)
                 while out and "=" in out[0] and not out[0].startswith("-"):
                     out.pop(0)
@@ -452,134 +483,92 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
             sub_m["context_tainted"] = True
             merges.append(sub_m)
 
-    segments, ok = _split_shell_segments(cleaned)
+    segments, ok, saw_subshell = _split_shell_segments(cleaned)
     if not ok:
         if _RAW_MERGE_HINT_RE.search(cmd):
             merges.append({"kind": "unparseable_merge", "reason": "Shell parse error on command containing merge token"})
         return merges
 
-    eff_cwd: Optional[str] = None
-    eff_branch: Optional[str] = None
-    eff_branch_dir: Optional[str] = None
-    context_tainted = False
+    # Fail-closed cross-segment context rule (Opus P1-1, P1-2, P2-1):
+    # Whenever ANY preceding segment changes directory, invokes a subshell/nested shell, or runs
+    # a branch/ref-mutating git command (`checkout`, `switch`, `fetch`, `pull`, `reset`, etc.),
+    # set `context_tainted = True` so NO merge exemptions or stale-ref guesses are ever granted!
+    context_tainted = saw_subshell
+    prior_ref_mutation = False
 
-    for raw_seg in segments:
+    for seg_idx, raw_seg in enumerate(segments):
         seg = _unwrap_segment(raw_seg)
         if not seg:
             continue
         exe = Path(seg[0]).name
         rest = seg[1:]
 
-        # Track directory switches across segments (`Opus P1-1`, `Astra R3-F03`)
-        if exe in ("cd", "pushd"):
-            args_cd = [a for a in rest if not a.startswith("-") or a == "-"]
-            if len(args_cd) != 1 or args_cd[0] == "-" or args_cd[0].startswith("~") or "$" in args_cd[0] or "__CMD_SUB__" in args_cd[0]:
-                context_tainted = True
-            else:
-                d = args_cd[0]
-                if eff_cwd and not os.path.isabs(d):
-                    eff_cwd = os.path.normpath(os.path.join(eff_cwd, d))
-                else:
-                    eff_cwd = d
-                eff_branch = None
-                eff_branch_dir = None
-            continue
-        if exe == "popd":
+        if exe in ("cd", "pushd", "popd"):
             context_tainted = True
             continue
 
-        # Unwrap `eval '...'` recursively!
+        # Unwrap `eval '...'` recursively AND taint subsequent segments (inner eval may switch branch/dir!)
         if exe == "eval" and rest:
             sub_m = inspect_merge_commands(" ".join(rest), _depth=_depth + 1)
             for m in sub_m:
-                if eff_cwd and not m.get("repo_dir"):
-                    m["repo_dir"] = eff_cwd
-                if eff_branch and not m.get("effective_branch"):
-                    m["effective_branch"] = eff_branch
-                if context_tainted:
-                    m["context_tainted"] = True
+                m["context_tainted"] = True
             merges.extend(sub_m)
+            context_tainted = True
             continue
 
-        # Unwrap `bash -c '...'` / `sh -lc '...'` recursively!
+        # Unwrap `bash -c '...'`, `bash <<< '...'`, or `echo "..." | bash` AND taint subsequent segments!
         if exe in SUBSHELL_BINS:
+            unwrapped_any = False
             i = 0
             while i < len(rest):
                 tok = rest[i]
+                if tok == "__HERESTRING__" and i + 1 < len(rest):
+                    sub_m = inspect_merge_commands(rest[i + 1], _depth=_depth + 1)
+                    for m in sub_m:
+                        m["context_tainted"] = True
+                    merges.extend(sub_m)
+                    unwrapped_any = True
+                    i += 2
+                    continue
                 if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
                     if i + 1 < len(rest):
                         sub_m = inspect_merge_commands(rest[i + 1], _depth=_depth + 1)
                         for m in sub_m:
-                            if eff_cwd and not m.get("repo_dir"):
-                                m["repo_dir"] = eff_cwd
-                            if eff_branch and not m.get("effective_branch"):
-                                m["effective_branch"] = eff_branch
-                            if context_tainted:
-                                m["context_tainted"] = True
+                            m["context_tainted"] = True
                         merges.extend(sub_m)
+                        unwrapped_any = True
                     break
                 i += 1
+            if not unwrapped_any and seg_idx > 0 and _RAW_MERGE_HINT_RE.search(cmd):
+                merges.append(
+                    {
+                        "kind": "unparseable_merge",
+                        "reason": f"Piped/scripted shell invocation ({exe}) with merge-like command cannot be statically verified",
+                    }
+                )
+            context_tainted = True
             continue
 
         if exe == "git":
             target_dir, subcmd, sub_args, dyn_ctx = _parse_git_prefix(rest)
-            step_dir = target_dir or eff_cwd
             if dyn_ctx:
                 context_tainted = True
 
-            # Track branch switches (`git checkout` / `git switch`) across segments!
-            if subcmd in ("checkout", "switch"):
-                arg_opts = _GIT_CHECKOUT_ARG_OPTS if subcmd == "checkout" else _GIT_SWITCH_ARG_OPTS
-                new_branch: Optional[str] = None
-                pos_args: List[str] = []
-                saw_dashdash = False
-                detached = False
-                j = 0
-                while j < len(sub_args):
-                    a = sub_args[j]
-                    if a == "--":
-                        saw_dashdash = True
-                        break
-                    if a in ("-d", "--detach"):
-                        detached = True
-                        j += 1
-                    elif a in ("-B", "-C") and j + 1 < len(sub_args):
-                        context_tainted = True
-                        j += 2
-                    elif a in ("-b", "-c", "--orphan") and j + 1 < len(sub_args):
-                        new_branch = sub_args[j + 1]
-                        j += 2
-                    elif a in arg_opts and j + 1 < len(sub_args):
-                        j += 2
-                    elif a.startswith("-"):
-                        j += 1
-                    else:
-                        pos_args.append(a)
-                        j += 1
-                # File-only checkout (`git checkout -- file.txt`) does not change branch
-                if saw_dashdash and not pos_args and not new_branch:
-                    continue
-                if detached:
-                    context_tainted = True
-                elif new_branch:
-                    if "$" in new_branch or "__CMD_SUB__" in new_branch or new_branch == "-":
-                        context_tainted = True
-                    else:
-                        eff_branch = new_branch
-                        eff_branch_dir = step_dir
-                elif pos_args:
-                    cand_b = pos_args[0]
-                    if cand_b == "-" or "$" in cand_b or "__CMD_SUB__" in cand_b:
-                        context_tainted = True
-                    else:
-                        eff_branch = cand_b
-                        eff_branch_dir = step_dir
+            # Any branch/ref/index-mutating git subcommand before a merge taints subsequent segments!
+            if subcmd in _GIT_STATE_SUBCMDS:
+                if subcmd == "pull":
+                    merges.append(
+                        {
+                            "kind": "git_pull",
+                            "repo_dir": target_dir,
+                            "context_tainted": context_tainted or dyn_ctx,
+                            "args": sub_args,
+                        }
+                    )
+                elif subcmd in ("fetch", "commit", "branch", "update-ref"):
+                    prior_ref_mutation = True
                 else:
                     context_tainted = True
-                continue
-
-            if subcmd in ("reset", "symbolic-ref"):
-                context_tainted = True
                 continue
 
             if subcmd == "merge":
@@ -619,14 +608,15 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
 
                 if is_abort_or_quit:
                     continue
-                # Only propagate eff_branch if it was set for the same repo dir
-                active_eff_branch = eff_branch if (eff_branch and eff_branch_dir == step_dir) else None
+                # If a prior ref-mutating command (`git fetch`, etc.) ran in the same command,
+                # require a pinned 40-char commit SHA (otherwise remote refs could move before merge!).
+                ref_tainted = prior_ref_mutation and not (len(refs) == 1 and bool(_FULL_SHA_RE.match(refs[0])))
                 merges.append(
                     {
                         "kind": "git_merge",
-                        "repo_dir": step_dir,
-                        "effective_branch": active_eff_branch,
-                        "context_tainted": context_tainted or dyn_ctx,
+                        "repo_dir": target_dir,
+                        "context_tainted": context_tainted or dyn_ctx or ref_tainted,
+                        "ref_tainted": ref_tainted,
                         "ff_mode": ff_mode,
                         "refs": refs,
                     }
@@ -695,7 +685,7 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                     merges.append(
                         {
                             "kind": "gh_pr_merge",
-                            "repo_dir": eff_cwd,
+                            "repo_dir": None,
                             "context_tainted": context_tainted,
                             "gh_repo": gh_repo,
                             "pr_ref": pr_ref,
@@ -976,12 +966,17 @@ def evaluate_merge_gate(
         if bm_err:
             reasons.append(bm_err)
         elif bm is not None and target_sha:
-            if bm["batch_sha"] == report_sha and target_sha in bm["pr_shas"]:
+            if (
+                bm["batch_sha"] == report_sha
+                and target_sha in bm["pr_shas"]
+                and git_is_ancestor(repo_root, bm["base_sha"], bm["batch_sha"])
+                and git_is_ancestor(repo_root, target_sha, bm["batch_sha"])
+            ):
                 batch_ok_sha = True
             else:
                 reasons.append(
-                    f"Batch manifest mismatch: report_sha={report_sha!r} vs batch_sha={bm['batch_sha']!r}, "
-                    f"target_sha={target_sha!r} in pr_heads={target_sha in bm['pr_shas']}"
+                    f"Batch manifest mismatch or uncontained commit: report_sha={report_sha!r} vs batch_sha={bm['batch_sha']!r}, "
+                    f"target_sha={target_sha!r} contained_in_batch={git_is_ancestor(repo_root, target_sha, bm['batch_sha'])}"
                 )
 
     if not target_sha:
@@ -1215,16 +1210,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 repo_root = repo_root.resolve()
 
-            # Resolve relative --report / --manifest / --batch-manifest / --auditor-dir:
-            # Prefer repo_root for default report path, base_cwd for explicit relative paths when present there.
+            # Resolve relative --report / --manifest / --batch-manifest / --auditor-dir with repo_root fallback (Opus P3-1)!
             if not report_path.is_absolute():
                 cand_cwd = (base_cwd / report_path).resolve()
                 report_path = cand_cwd if cand_cwd.is_file() else (repo_root / report_path).resolve()
-            manifest_path = _resolve_rel(manifest_path, base_cwd)
+            if manifest_path is not None and not manifest_path.is_absolute():
+                cand_m = (base_cwd / manifest_path).resolve()
+                manifest_path = cand_m if cand_m.is_file() else (repo_root / manifest_path).resolve()
             if batch_manifest_path is not None and not batch_manifest_path.is_absolute():
                 cand_bm = (base_cwd / batch_manifest_path).resolve()
                 batch_manifest_path = cand_bm if cand_bm.is_file() else (repo_root / batch_manifest_path).resolve()
-            auditor_dir = _resolve_rel(auditor_dir, base_cwd)
+            if auditor_dir is not None and not auditor_dir.is_absolute():
+                cand_ad = (base_cwd / auditor_dir).resolve()
+                auditor_dir = cand_ad if cand_ad.is_dir() else (repo_root / auditor_dir).resolve()
 
             merges = inspect_merge_commands(cmd_str)
             if not merges:
@@ -1248,12 +1246,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "QA merge gate blocked: raw `gh api` merge/mergePullRequest bypasses PR SHA verification.",
                     )
                 if m.get("context_tainted"):
+                    if m.get("ref_tainted"):
+                        return _emit_hook_deny(
+                            args.hook_format,
+                            "QA merge gate fail-closed: ref-mutating command (e.g. git fetch) precedes merge without a pinned 40-char commit SHA; run fetch and merge separately or pass the exact commit SHA.",
+                        )
                     return _emit_hook_deny(
                         args.hook_format,
-                        "QA merge gate fail-closed: dynamic directory/branch switch precedes merge; run merge as a standalone command.",
+                        "QA merge gate fail-closed: command combines branch/directory/subshell state changes with merge; run the merge as a standalone command.",
                     )
 
-                # Resolve per-merge repo dir (honouring `cd <dir>` and `git -C <dir>`)
+                # Resolve per-merge repo dir (honouring standalone `git -C <dir>`)
                 if m.get("repo_dir"):
                     raw_dir = Path(m["repo_dir"])
                     cand_dir = raw_dir if raw_dir.is_absolute() else (base_cwd / raw_dir).resolve()
@@ -1262,17 +1265,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     m_repo = repo_root
 
-                # Re-anchor default relative report/manifest to m_repo if `cd`/`git -C` switched repos!
+                # Re-anchor default relative report/manifest to m_repo if `git -C` switched repos!
                 m_report = args.report if args.report.is_absolute() else (m_repo / args.report).resolve()
                 if m_repo == repo_root:
                     m_report = report_path
                 m_manifest = manifest_path if manifest_path is not None else None
 
+                if kind == "git_pull":
+                    cur_branch = resolve_current_branch(m_repo)
+                    if cur_branch and cur_branch not in PROTECTED_BRANCHES:
+                        continue
+                    return _emit_hook_deny(
+                        args.hook_format,
+                        f"QA merge gate blocked: `git pull` on protected branch {cur_branch!r} merges unverified remote commits; run `git fetch` then merge a QA-verified commit SHA.",
+                    )
+
                 resolved_target_sha = ""
                 if kind == "git_merge":
-                    eff_branch = m.get("effective_branch")
-                    cur_branch = eff_branch if eff_branch else resolve_current_branch(m_repo)
-                    dest_ref = eff_branch if eff_branch else "HEAD"
+                    cur_branch = resolve_current_branch(m_repo)
+                    dest_ref = "HEAD"
                     refs = m.get("refs") or []
                     ff_mode = m.get("ff_mode", "default")
 
@@ -1307,14 +1318,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                             f"QA merge gate fail-closed: unable to resolve destination ref {dest_ref!r}.",
                         )
 
-                    # Check ancestry unless a VALIDATED batch manifest proves dest_sha is on base_sha..batch_sha
-                    # AND resolved_target_sha is a recorded constituent PR!
+                    # Check ancestry unless a VALIDATED batch manifest proves BOTH:
+                    #   (a) bm_base AND resolved_target_sha are real ancestors of bm_batch (Opus P3-2!), AND
+                    #   (b) dest_sha is strictly on the bm_base..bm_batch landing chain!
                     batch_covers_ancestry = False
                     if validated_bm is not None and resolved_target_sha in validated_bm["pr_shas"]:
                         bm_base = validated_bm["base_sha"]
                         bm_batch = validated_bm["batch_sha"]
-                        if dest_sha == bm_base or (
-                            git_is_ancestor(m_repo, bm_base, dest_sha) and git_is_ancestor(m_repo, dest_sha, bm_batch)
+                        if (
+                            git_is_ancestor(m_repo, bm_base, bm_batch)
+                            and git_is_ancestor(m_repo, resolved_target_sha, bm_batch)
+                            and (
+                                dest_sha == bm_base
+                                or (git_is_ancestor(m_repo, bm_base, dest_sha) and git_is_ancestor(m_repo, dest_sha, bm_batch))
+                            )
                         ):
                             batch_covers_ancestry = True
 

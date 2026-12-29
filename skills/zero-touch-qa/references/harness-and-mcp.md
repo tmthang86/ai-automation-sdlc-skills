@@ -60,6 +60,7 @@ printf '{"command":"gh pr merge 42 --squash --match-head-commit %s"}\n' "$HEAD_S
 - **`git merge <ref>`:** Resolves the incoming `<ref>` commit SHA (not destination HEAD!) and requires `HEAD` to be an ancestor of `<ref>` (so no untested 3-way tree is synthesized) unless `--batch-manifest` is provided.
 - **Lean SDLC allowances:** On non-protected feature branches, `git merge --ff-only` (Round 2+ Reviewer Takeover) and `git merge main` / `origin/main` (post-wave sync) pass without blocking.
 - **Wave Batch CI & Low-risk PRs:** Pass `--batch-manifest batch-manifest.json` when landing PRs tested together on `batch_sha`. For docs-only (`Low`) PRs (never control files like `AGENTS.md`/`SKILL.md`), either define a lightweight `docs` profile in `qa-engine.json` (`--allow-profile docs`) or land via protected-branch CI.
+- **Standalone merges & defense-in-depth scope:** Chained branch/directory/ref-changing prefixes (e.g. `git checkout ... && git merge ...`, `cd ... && git merge ...`, `git fetch && git merge ...`) fail closed so each merge runs as an unambiguous standalone command. Local PreToolUse hooks are defense-in-depth for standard CLI invocations; protected-branch CI remains the authoritative server-side merge gate against arbitrary scripts/APIs.
 
 ## 3. Running Layer 4 Parallel Specialist Auditors
 - **Antigravity:** `run_workflow` (`parallel()` over `required_auditor_groups`) or parallel `invoke_subagent` calls inspecting each group's Contact Sheet PNG(s) + raw zoom when needed.

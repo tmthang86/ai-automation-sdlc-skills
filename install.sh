@@ -245,9 +245,14 @@ for t in "${TARGET_LIST[@]}"; do
           [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
         else
           if [ -n "$BACKUP_DIR" ] && { [ -L "${BACKUP_DIR}/${s}" ] || [ -e "${BACKUP_DIR}/${s}" ]; }; then
-            mv "${BACKUP_DIR}/${s}" "$DEST" || true
+            if mv "${BACKUP_DIR}/${s}" "$DEST"; then
+              rm -rf "$BACKUP_DIR"
+            else
+              echo "Warning: restore failed; original preserved at ${BACKUP_DIR}/${s}" >&2
+            fi
+          elif [ -n "$BACKUP_DIR" ]; then
+            rm -rf "$BACKUP_DIR"
           fi
-          [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
           echo "Error: failed to create symlink ${DEST} -> ${SRC}" >&2
           exit 1
         fi
@@ -276,9 +281,14 @@ for t in "${TARGET_LIST[@]}"; do
           [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
         else
           if [ -n "$BACKUP_DIR" ] && { [ -L "${BACKUP_DIR}/${s}" ] || [ -e "${BACKUP_DIR}/${s}" ]; }; then
-            mv "${BACKUP_DIR}/${s}" "$DEST" || true
+            if mv "${BACKUP_DIR}/${s}" "$DEST"; then
+              rm -rf "$BACKUP_DIR"
+            else
+              echo "Warning: restore failed; original preserved at ${BACKUP_DIR}/${s}" >&2
+            fi
+          elif [ -n "$BACKUP_DIR" ]; then
+            rm -rf "$BACKUP_DIR"
           fi
-          [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
           rm -rf "$STAGE_PARENT"
           echo "Error: failed to swap staged skill into ${DEST}" >&2
           exit 1

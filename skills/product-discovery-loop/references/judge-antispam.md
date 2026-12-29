@@ -51,14 +51,22 @@
     --inbox .discovery/state/observations.jsonl \
     --run-id <run_id> --count 1 --max-enhancements-per-week 3
   ```
-- Record processed observations transactionally and reconcile the reservation (omit `HOLD` IDs):
+- Record processed observations transactionally and reconcile the reservation with matching `--run-id` (omit `HOLD` IDs):
   ```bash
   python3 <SKILL_DIR>/scripts/gate_common.py mark-triaged \
     --inbox .discovery/state/observations.jsonl \
     --ids "obs1,obs2" \
     --filed-enhancements "#144" \
     --reservation-id <reservation_id> \
+    --run-id <run_id> \
     --max-enhancements-per-week 3
+  ```
+- If a reservation was acquired but **0** external enhancement issues were actually created, explicitly release it either via `--release-unused` on `mark-triaged` or via:
+  ```bash
+  python3 <SKILL_DIR>/scripts/gate_common.py release-enhancement-reservation \
+    --inbox .discovery/state/observations.jsonl \
+    --reservation-id <reservation_id> \
+    --run-id <run_id>
   ```
 - If running outside `run_discovery.sh`, call `gate_common.py finalize-run --state .discovery/state/last_run.json --run-id <run_id> --head-sha <gate_head_sha> --outcome completed`.
 

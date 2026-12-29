@@ -119,7 +119,7 @@ def validate_manifest(manifest: Any, repo_root: Path) -> List[str]:
         errors.append("'project' must be a non-empty string")
 
     plat = manifest.get("platform")
-    if plat not in VALID_PLATFORMS:
+    if not isinstance(plat, str) or plat not in VALID_PLATFORMS:
         errors.append(f"Invalid platform {plat!r}; allowed: {sorted(VALID_PLATFORMS)}")
 
     repo_real = Path(os.path.realpath(str(repo_root)))
@@ -338,8 +338,11 @@ def collect_screenshots_safe(
         for p in sorted(run_shots_real.rglob("*.png")):
             if p.is_file():
                 real_p = Path(os.path.realpath(str(p)))
-                if _is_within(real_p, run_shots_real):
-                    found.add(str(real_p.relative_to(repo_real)))
+                if not _is_within(real_p, run_shots_real):
+                    continue
+                if fresh_since_ts is not None and real_p.stat().st_mtime < fresh_since_ts:
+                    continue
+                found.add(str(real_p.relative_to(repo_real)))
 
     # 2. Repo-level screenshot_globs (must stay inside repo, outside report_dir, and be fresh if fresh_since_ts set).
     for pat in patterns:

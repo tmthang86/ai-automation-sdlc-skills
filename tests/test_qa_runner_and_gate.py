@@ -385,6 +385,7 @@ class QaRunnerAndGateTests(unittest.TestCase):
             "nice -n10 docker pull x",
             "timeout -k5 60 docker pull x",
             "sudo -nE docker pull x",
+            "git commit -m 'git merge docs' && sudo -i ls",
         ):
             self.assertEqual(qmg.inspect_merge_commands(safe_cmd), [], f"False positive on safe cmd: {safe_cmd}")
 
@@ -430,6 +431,21 @@ class QaRunnerAndGateTests(unittest.TestCase):
         self.assertEqual(qmg.inspect_merge_commands('echo "git merge feat" |\n  bash')[0]["kind"], "unparseable_merge")
         self.assertEqual(qmg.inspect_merge_commands('echo "gh pr merge 1 --admin" |\nsh')[0]["kind"], "unparseable_merge")
         self.assertEqual(qmg.inspect_merge_commands('echo "git merge feat" | (bash)')[0]["kind"], "unparseable_merge")
+        # Opus R7 F1: piped shells behind unrecognised wrapper options MUST still fail closed!
+        for piped_wrapper in (
+            "echo 'gh pr merge 1 --admin' | sudo -s",
+            "echo 'gh pr merge 1 --admin' | sudo -i",
+            "echo 'gh pr merge 1 --admin' | sudo -i bash",
+            "echo 'gh pr merge 1 --admin' | sudo --user=root bash",
+            "echo 'gh pr merge 1 --admin' | sudo -nu root bash",
+            "echo 'gh pr merge 1 --admin' | time -l bash",
+            "echo 'gh pr merge 1 --admin' | env --block-signal bash",
+        ):
+            self.assertEqual(
+                qmg.inspect_merge_commands(piped_wrapper)[0]["kind"],
+                "unparseable_merge",
+                f"Must catch piped wrapped shell: {piped_wrapper}",
+            )
         self.assertEqual(qmg.inspect_merge_commands("cat <(git merge feat)")[0]["refs"], ["feat"])
         self.assertEqual(qmg.inspect_merge_commands("git pull --ff-only origin feat")[0]["kind"], "git_pull")
         # Opus R5 P2-2 / P2-3: aliases, rebase, commit+pinned-SHA, env -C, GIT_DIR, repeated -C, builtin cd

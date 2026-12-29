@@ -612,7 +612,14 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
         seg, wrap_tainted, unrec_opt = _unwrap_segment(raw_seg)
         if unrec_opt:
             seg_text = " ".join(raw_seg)
-            if _RAW_MERGE_HINT_RE.search(seg_text):
+            feeds_shell = ("|" in prev_sep.replace("||", "")) and (
+                any(Path(t).name in SUBSHELL_BINS for t in raw_seg)
+                or (
+                    any(Path(t).name == "sudo" for t in raw_seg)
+                    and any(re.match(r"^(?:-[A-Za-z]*[si]|--(?:shell|login))$", t) for t in raw_seg)
+                )
+            )
+            if _RAW_MERGE_HINT_RE.search(cmd if feeds_shell else seg_text):
                 merges.append(
                     {
                         "kind": "unparseable_merge",

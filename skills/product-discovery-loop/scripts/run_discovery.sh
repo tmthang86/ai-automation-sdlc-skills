@@ -103,15 +103,16 @@ PY
   eval "$CFG_EXPORTS"
 fi
 
-# Deterministic repo content snapshot (HEAD + refs + diff HEAD + untracked files outside .discovery/state/).
+# Deterministic worktree-local content snapshot (HEAD + symbolic HEAD + index stage + diff HEAD + untracked files).
+# Scoped to THIS worktree so concurrent commits in sibling Lean SDLC worktrees never false-trigger!
 repo_snapshot() {
   python3 - <<'PY'
 import hashlib, subprocess, sys
 from pathlib import Path
 
-def git_bytes(args):
+def git_bytes(args, allow_rc1=False):
     res = subprocess.run(["git", "--no-optional-locks", *args], capture_output=True)
-    if res.returncode != 0:
+    if res.returncode != 0 and not (allow_rc1 and res.returncode == 1):
         sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
         sys.exit(res.returncode or 1)
     return res.stdout
@@ -119,9 +120,11 @@ def git_bytes(args):
 h = hashlib.sha256()
 h.update(b"HEAD\0")
 h.update(git_bytes(["rev-parse", "HEAD"]))
-h.update(b"REFS\0")
-# show-ref exits 1 only on unborn repo; rev-parse HEAD above already proved HEAD exists
-h.update(git_bytes(["show-ref"]))
+h.update(b"SYMHEAD\0")
+# symbolic-ref exits 1 on detached HEAD (captured cleanly as empty bytes vs refs/heads/...)
+h.update(git_bytes(["symbolic-ref", "-q", "HEAD"], allow_rc1=True))
+h.update(b"INDEX\0")
+h.update(git_bytes(["ls-files", "--stage", "-z", "--", ".", ":(exclude).discovery/state"]))
 h.update(b"DIFF\0")
 h.update(git_bytes(["diff", "HEAD", "--binary", "--", ".", ":(exclude).discovery/state"]))
 h.update(b"UNTRACKED\0")

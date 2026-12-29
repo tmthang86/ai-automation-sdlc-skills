@@ -152,6 +152,22 @@ class CustomerLabGateTests(unittest.TestCase):
             code_dup, _ = clg.evaluate_customer_lab(manifest_path, reports)
             self.assertEqual(code_dup, clg.EXIT_INCOMPLETE)
 
+            # 9. Unrounded threshold comparison: 2/3 (0.66666...) < 0.6667 MUST be BLOCKED, NOT READY (R3-F14)!
+            m_3 = {**manifest, "expected_personas": ["P1", "P2", "P3"], "min_buy_now_ratio": 0.6667}
+            manifest_path.write_text(json.dumps(m_3), encoding="utf-8")
+            (reports / "P4.json").unlink()
+            (reports / "P3.json").write_text(json.dumps(_make_report("P3", verdict="LEAN_BUY")), encoding="utf-8")
+            code_round, res_round = clg.evaluate_customer_lab(manifest_path, reports)
+            self.assertEqual(code_round, clg.EXIT_BLOCKED, res_round)
+
+            # 10. Non-string unhashable verdict `[]` and huge integer score MUST return structured INCOMPLETE (no TypeError/OverflowError; Opus P3-4, R3-F19)!
+            bad_types = _make_report("P3")
+            bad_types["verdict"] = []
+            bad_types["score_out_of_10"] = 10**400
+            (reports / "P3.json").write_text(json.dumps(bad_types), encoding="utf-8")
+            code_badt, res_badt = clg.evaluate_customer_lab(manifest_path, reports)
+            self.assertEqual(code_badt, clg.EXIT_INCOMPLETE, res_badt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,11 +143,21 @@ def check_origin(url: str, config: Dict[str, Any]) -> Tuple[bool, str]:
     if mode not in ALLOWED_ENV_MODES:
         return False, f"environment.mode={mode!r} is forbidden (must be one of {sorted(ALLOWED_ENV_MODES)})"
 
+    raw_url = str(url or "").strip()
     base_url = str(env_cfg.get("base_url") or "").strip()
-    resolved = urljoin(base_url, url) if base_url and url.startswith("/") else url
+    resolved = urljoin(base_url, raw_url) if base_url and raw_url.startswith("/") else raw_url
+
+    # Reject backslashes, ASCII control chars, and URL userinfo (prevents WHATWG vs RFC3986 host split like http://evil.com\@localhost/).
+    if "\\" in raw_url or "\\" in resolved:
+        return False, f"Refused URL containing backslash: {resolved!r}"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in resolved):
+        return False, f"Refused URL containing control characters: {resolved!r}"
+
     parsed = urlparse(resolved)
     if parsed.scheme not in ("http", "https"):
         return False, f"Unsupported URL scheme {parsed.scheme!r} for {resolved!r}"
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False, f"Refused URL containing userinfo/@ in authority: {resolved!r}"
 
     host = (parsed.hostname or "").lower()
     if not host:
@@ -169,6 +179,15 @@ def check_origin(url: str, config: Dict[str, Any]) -> Tuple[bool, str]:
             return False, f"URL {resolved!r} matched deny_list.url_patterns ({pat!r})"
 
     return True, "allowed"
+
+
+def validate_environment(config: Dict[str, Any]) -> Tuple[bool, str]:
+    """Validate both environment.mode and environment.base_url against allowed_hosts."""
+    env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
+    base_url = str(env_cfg.get("base_url") or "").strip()
+    if not base_url:
+        return False, "environment.base_url is missing (fail-closed)"
+    return check_origin(base_url, config)
 
 
 def evaluate_label(label: Optional[str], config: Dict[str, Any], *, test_id: str = "") -> Tuple[bool, str]:
@@ -219,10 +238,9 @@ def evaluate_request(method: str, url: str, config: Dict[str, Any]) -> Tuple[boo
 
 def evaluate_action(step: Any, config: Dict[str, Any]) -> Tuple[bool, str]:
     """Validate a single Explorer action step in code before execution."""
-    env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
-    mode = str(env_cfg.get("mode") or "").strip().lower()
-    if mode not in ALLOWED_ENV_MODES:
-        return False, f"environment.mode={mode!r} is forbidden (must be one of {sorted(ALLOWED_ENV_MODES)})"
+    ok_env, env_reason = validate_environment(config)
+    if not ok_env:
+        return False, env_reason
 
     if not isinstance(step, dict):
         return False, "Action step must be a JSON object"
@@ -258,10 +276,8 @@ def validate_plan(plan: Any, config: Dict[str, Any]) -> Tuple[bool, Dict[str, An
         return False, {"allowed": False, "errors": ["Plan must be an object containing a 'steps' array"]}
 
     errors: List[str] = []
-    # Always validate environment mode + base_url origin upfront so click-only plans cannot bypass production guard!
-    env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
-    base_url = str(env_cfg.get("base_url") or "").strip()
-    ok_env, env_reason = check_origin(base_url, config)
+    # Always validate environment mode + base_url origin upfront so click-only plans cannot bypass origin/prod guard!
+    ok_env, env_reason = validate_environment(config)
     if not ok_env:
         errors.append(f"environment: {env_reason}")
 
@@ -296,6 +312,8 @@ def export_js_policy(config: Dict[str, Any]) -> Dict[str, Any]:
     )
     return {
         "unicode_normalization": "NFC",
+        "reject_backslashes": True,
+        "reject_userinfo": True,
         "allowed_modes": sorted(ALLOWED_ENV_MODES),
         "mode": env_cfg.get("mode"),
         "base_url": env_cfg.get("base_url"),

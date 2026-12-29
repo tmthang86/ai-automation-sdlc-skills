@@ -331,7 +331,8 @@ def evaluate_gate(
         }
 
     has_diff = bool(delta.get("matched_files"))
-    weekly_due = weekly_days > 0 and (last_weekly_ts <= 0.0 or (now - last_weekly_ts) >= weekly_days * 86400.0)
+    raw_weekly_due = weekly_days > 0 and (last_weekly_ts <= 0.0 or (now - last_weekly_ts) >= weekly_days * 86400.0)
+    weekly_due = raw_weekly_due and ("enhancement" in allowed_lenses)
     cooldown_ok = last_run_ts <= 0.0 or (now - last_run_ts) >= cooldown_hours * 3600.0
 
     trigger_reason = ""
@@ -339,7 +340,7 @@ def evaluate_gate(
         trigger_reason = "manual_force"
     elif has_diff and cooldown_ok:
         trigger_reason = "diff_changed"
-    elif weekly_due and cooldown_ok and "enhancement" in allowed_lenses:
+    elif weekly_due and cooldown_ok:
         trigger_reason = "weekly_cadence"
     elif has_diff and not cooldown_ok:
         return EXIT_SKIP, {
@@ -469,12 +470,20 @@ def finalize_run(
                     f"Reservation ownership mismatch: active run_id={active_id!r}, got {run_id!r} (zero state mutated)"
                 )
             res_sha = str(res.get("head_sha") or "")
-            if head_sha and res_sha and head_sha != res_sha:
+            if not head_sha or (res_sha and head_sha != res_sha):
                 raise ValueError(
-                    f"Reservation head_sha mismatch: reserved={res_sha!r}, got={head_sha!r} (zero state mutated)"
+                    f"Reservation head_sha required and must match reserved={res_sha!r}, got={head_sha!r} (zero state mutated)"
+                )
+            res_lenses = res.get("allowed_lenses")
+            enhancement_allowed = True if not isinstance(res_lenses, list) else ("enhancement" in res_lenses)
+            if mark_weekly is True and not enhancement_allowed:
+                raise ValueError(
+                    f"Cannot mark weekly enhancement sweep done: reservation {active_id!r} excluded 'enhancement' lens ({res_lenses})"
                 )
             captured_sha = res_sha or head_sha
-            should_mark_weekly = bool(mark_weekly) if mark_weekly is not None else bool(res.get("weekly_due", False))
+            should_mark_weekly = (
+                bool(mark_weekly) if mark_weekly is not None else bool(res.get("weekly_due", False))
+            ) and enhancement_allowed
             state.pop("active_reservation", None)
 
         daily_runs = state.get("daily_runs") if isinstance(state.get("daily_runs"), dict) else {}
@@ -591,6 +600,21 @@ def parse_decisions_memory(decisions_file: Optional[Path]) -> Tuple[List[Dict[st
     return suppressed, unparsed_rows
 
 
+def _append_jsonl_record(path: Path, record: Dict[str, Any]) -> None:
+    """Append a single JSONL record safely even when existing file lacks a trailing newline."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    needs_nl = False
+    if path.exists() and path.stat().st_size > 0:
+        with path.open("rb") as rfh:
+            rfh.seek(-1, os.SEEK_END)
+            needs_nl = rfh.read(1) != b"\n"
+    payload = ("\n" if needs_nl else "") + json.dumps(record, ensure_ascii=False) + "\n"
+    with path.open("ab") as wfh:
+        wfh.write(payload.encode("utf-8"))
+        wfh.flush()
+        os.fsync(wfh.fileno())
+
+
 def summarize_untriaged(
     inbox_file: Path,
     *,
@@ -631,9 +655,20 @@ def summarize_untriaged(
             if rtype == "enhancement_reservation":
                 rid = str(row.get("reservation_id") or "").strip()
                 cnt = row.get("count")
-                exp = row.get("expires_at")
-                if rid and isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0 and isinstance(exp, (int, float)):
-                    reservations_by_id[rid] = {"count": cnt, "expires_at": float(exp)}
+                res_ts = _parse_iso_ts(row.get("ts"))
+                if rid and isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0 and res_ts is not None:
+                    # Reservations stay durable for the full 7-day rolling window until explicitly reconciled or released!
+                    reservations_by_id[rid] = {
+                        "count": cnt,
+                        "ts": res_ts,
+                        "run_id": str(row.get("run_id") or "").strip(),
+                    }
+                continue
+
+            if rtype == "enhancement_reservation_release":
+                rid = str(row.get("reservation_id") or "").strip()
+                if rid:
+                    reconciled_res_ids.add(rid)
                 continue
 
             if rtype == "triage_mark":
@@ -668,7 +703,7 @@ def summarize_untriaged(
     enhancements_reserved_active = sum(
         info["count"]
         for rid, info in reservations_by_id.items()
-        if rid not in reconciled_res_ids and rid != ignore_reservation_id and info["expires_at"] > now
+        if rid not in reconciled_res_ids and rid != ignore_reservation_id and info["ts"] >= week_cutoff
     )
 
     # Count distinct run_id (or distinct commit_sha+date fallback) per root_cause_key within window!
@@ -710,6 +745,8 @@ def summarize_untriaged(
         "rejected_or_deferred_memory": suppressed_mem,
         "unparsed_decision_rows": unparsed_mem,
         "untriaged": untriaged,
+        "_reservations": reservations_by_id,
+        "_reconciled_res_ids": sorted(reconciled_res_ids),
     }
 
 
@@ -719,10 +756,9 @@ def reserve_enhancements(
     count: int,
     run_id: str = "",
     max_enhancements_per_week: int = 3,
-    ttl_sec: float = 1800.0,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Reserve enhancement filing capacity BEFORE creating external GitHub issues."""
+    """Durably reserve weekly enhancement slots under lock BEFORE creating external GitHub issues."""
     if not isinstance(count, int) or isinstance(count, bool) or count < 1:
         raise ValueError("count must be an integer >= 1")
     with file_lock(inbox_file):
@@ -737,19 +773,44 @@ def reserve_enhancements(
                 f"but only {rem} slot(s) remain this week (filed={cur['enhancements_filed_last_7d']}, "
                 f"reserved={cur['enhancements_reserved_active']}, limit={max_enhancements_per_week})."
             )
-        inbox_file.parent.mkdir(parents=True, exist_ok=True)
         record = {
             "record_type": "enhancement_reservation",
             "reservation_id": re_env.make_run_id(),
             "run_id": run_id,
             "count": count,
             "ts": _iso_utc(now),
-            "expires_at": now + float(ttl_sec),
         }
-        with inbox_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        _append_jsonl_record(inbox_file, record)
+        return record
+
+
+def release_enhancement_reservation(
+    inbox_file: Path,
+    *,
+    reservation_id: str,
+    run_id: str = "",
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Explicitly release an unused enhancement reservation when zero external issues were created."""
+    if not reservation_id or not reservation_id.strip():
+        raise ValueError("reservation_id is required")
+    with file_lock(inbox_file):
+        now = _utc_now(now_ts)
+        cur = summarize_untriaged(inbox_file, now_ts=now)
+        res_map = cur["_reservations"]
+        reconciled = set(cur["_reconciled_res_ids"])
+        if reservation_id not in res_map or reservation_id in reconciled:
+            raise ValueError(f"Unknown or already reconciled enhancement reservation: {reservation_id!r}")
+        expected_run = res_map[reservation_id].get("run_id") or ""
+        if expected_run and run_id != expected_run:
+            raise ValueError(f"Reservation {reservation_id!r} belongs to run_id={expected_run!r}, got {run_id!r}")
+        record = {
+            "record_type": "enhancement_reservation_release",
+            "reservation_id": reservation_id,
+            "run_id": run_id,
+            "ts": _iso_utc(now),
+        }
+        _append_jsonl_record(inbox_file, record)
         return record
 
 
@@ -759,28 +820,49 @@ def append_triage_mark(
     triaged_obs_ids: List[str],
     filed_enhancements: Optional[List[str]] = None,
     reservation_id: str = "",
+    run_id: str = "",
+    release_unused: bool = False,
     max_enhancements_per_week: int = 3,
     override_cap: bool = False,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Transactionally enforce weekly enhancement cap under lock and append immutable triage_mark."""
+    """Transactionally enforce weekly cap & reservation ownership under lock and append triage_mark."""
     enhs = [e for e in (filed_enhancements or []) if e]
     with file_lock(inbox_file):
+        now = _utc_now(now_ts)
+        cur_full = summarize_untriaged(
+            inbox_file,
+            max_enhancements_per_week=max_enhancements_per_week,
+            ignore_reservation_id=reservation_id,
+            now_ts=now,
+        )
+        if reservation_id:
+            res_map = cur_full["_reservations"]
+            reconciled = set(cur_full["_reconciled_res_ids"])
+            if reservation_id not in res_map:
+                raise ValueError(f"Unknown enhancement reservation_id: {reservation_id!r}")
+            if reservation_id in reconciled:
+                raise ValueError(f"Enhancement reservation {reservation_id!r} was already reconciled")
+            res_info = res_map[reservation_id]
+            expected_run = res_info.get("run_id") or ""
+            if expected_run and run_id != expected_run:
+                raise ValueError(f"Reservation {reservation_id!r} belongs to run_id={expected_run!r}, got {run_id!r}")
+            if len(enhs) > res_info["count"] and not override_cap:
+                raise ValueError(
+                    f"Filed {len(enhs)} enhancement(s), exceeding reserved count {res_info['count']} for {reservation_id!r}"
+                )
+            if not enhs and not release_unused:
+                raise ValueError(
+                    f"Refusing to reconcile enhancement reservation {reservation_id!r} with 0 filed enhancements "
+                    f"without explicit release_unused=True (prevents silent slot release after partial filing)."
+                )
         if enhs and not override_cap:
-            cur = summarize_untriaged(
-                inbox_file,
-                max_enhancements_per_week=max_enhancements_per_week,
-                ignore_reservation_id=reservation_id,
-                now_ts=now_ts,
-            )
-            rem = cur["enhancements_remaining_this_week"]
+            rem = cur_full["enhancements_remaining_this_week"]
             if len(enhs) > rem:
                 raise ValueError(
                     f"Weekly enhancement cap exceeded: attempted to record {len(enhs)} enhancement(s), "
                     f"but only {rem} slot(s) remain this week (limit={max_enhancements_per_week})."
                 )
-        now = _utc_now(now_ts)
-        inbox_file.parent.mkdir(parents=True, exist_ok=True)
         record: Dict[str, Any] = {
             "record_type": "triage_mark",
             "ts": _iso_utc(now),
@@ -789,10 +871,9 @@ def append_triage_mark(
         }
         if reservation_id:
             record["reservation_id"] = reservation_id
-        with inbox_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        if run_id:
+            record["run_id"] = run_id
+        _append_jsonl_record(inbox_file, record)
         return record
 
 
@@ -845,18 +926,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_unt.add_argument("--decisions", type=Path, default=Path(".discovery/decisions.md"))
     p_unt.add_argument("--max-enhancements-per-week", type=int, default=3)
 
-    p_res = sub.add_parser("reserve-enhancements", help="Reserve weekly enhancement slots under lock BEFORE gh issue create")
+    p_res = sub.add_parser("reserve-enhancements", help="Durably reserve weekly enhancement slots under lock BEFORE gh issue create")
     p_res.add_argument("--inbox", type=Path, default=Path(".discovery/state/observations.jsonl"))
     p_res.add_argument("--count", type=int, required=True)
     p_res.add_argument("--run-id", default="")
     p_res.add_argument("--max-enhancements-per-week", type=int, default=3)
-    p_res.add_argument("--ttl-sec", type=float, default=1800.0)
+
+    p_rel_enh = sub.add_parser("release-enhancement-reservation", help="Release an unused enhancement reservation when 0 issues were filed")
+    p_rel_enh.add_argument("--inbox", type=Path, default=Path(".discovery/state/observations.jsonl"))
+    p_rel_enh.add_argument("--reservation-id", required=True)
+    p_rel_enh.add_argument("--run-id", default="")
 
     p_mark = sub.add_parser("mark-triaged", help="Transactionally enforce weekly cap & append triage_mark")
     p_mark.add_argument("--inbox", type=Path, default=Path(".discovery/state/observations.jsonl"))
     p_mark.add_argument("--ids", required=True)
     p_mark.add_argument("--filed-enhancements", default="")
     p_mark.add_argument("--reservation-id", default="")
+    p_mark.add_argument("--run-id", default="")
+    p_mark.add_argument("--release-unused", action="store_true")
     p_mark.add_argument("--max-enhancements-per-week", type=int, default=3)
     p_mark.add_argument("--override-cap", action="store_true")
 
@@ -925,6 +1012,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             decisions_file=args.decisions,
             max_enhancements_per_week=args.max_enhancements_per_week,
         )
+        summary.pop("_reservations", None)
+        summary.pop("_reconciled_res_ids", None)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
@@ -935,7 +1024,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 count=args.count,
                 run_id=args.run_id,
                 max_enhancements_per_week=args.max_enhancements_per_week,
-                ttl_sec=args.ttl_sec,
+            )
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "release-enhancement-reservation":
+        try:
+            rec = release_enhancement_reservation(
+                args.inbox,
+                reservation_id=args.reservation_id,
+                run_id=args.run_id,
             )
         except ValueError as exc:
             print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
@@ -952,6 +1053,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 triaged_obs_ids=ids,
                 filed_enhancements=enhs,
                 reservation_id=args.reservation_id,
+                run_id=args.run_id,
+                release_unused=args.release_unused,
                 max_enhancements_per_week=args.max_enhancements_per_week,
                 override_cap=args.override_cap,
             )

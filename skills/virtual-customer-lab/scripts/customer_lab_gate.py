@@ -24,6 +24,7 @@ Python 3.9+ stdlib only (zero external dependencies).
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import json
 import math
 import sys
@@ -64,6 +65,16 @@ def _is_nonempty_str(val: Any) -> bool:
 
 def _is_optional_str(val: Any) -> bool:
     return val is None or isinstance(val, str)
+
+
+def _safe_finite_number(val: Any) -> Optional[float]:
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _screenshot_exists(reports_dir: Path, shot: str) -> bool:
@@ -128,17 +139,15 @@ def evaluate_customer_lab(
 
     raw_ratio = manifest.get("min_buy_now_ratio", 0.75)
     min_buy_now_ratio = 0.75
-    if (
-        not isinstance(raw_ratio, (int, float))
-        or isinstance(raw_ratio, bool)
-        or not math.isfinite(float(raw_ratio))
-        or not (0.0 < float(raw_ratio) <= 1.0)
-    ):
+    min_buy_now_frac = Fraction(3, 4)
+    parsed_ratio = _safe_finite_number(raw_ratio)
+    if parsed_ratio is None or not (0.0 < parsed_ratio <= 1.0):
         incomplete_reasons.append(
             f"Manifest 'min_buy_now_ratio' must be a finite number in (0, 1], got {raw_ratio!r}"
         )
     else:
-        min_buy_now_ratio = float(raw_ratio)
+        min_buy_now_ratio = parsed_ratio
+        min_buy_now_frac = Fraction(str(raw_ratio))
 
     if not run_id:
         incomplete_reasons.append("Manifest missing non-empty 'run_id'")
@@ -204,19 +213,15 @@ def evaluate_customer_lab(
                 f"Persona '{pid}' stale artifact_sha256={rep['artifact_sha256']!r} != {artifact_sha!r}"
             )
 
-        score = rep["score_out_of_10"]
-        if (
-            not isinstance(score, (int, float))
-            or isinstance(score, bool)
-            or not math.isfinite(float(score))
-            or not (0.0 <= float(score) <= 10.0)
-        ):
-            incomplete_reasons.append(f"Persona '{pid}' invalid score_out_of_10={score!r}")
+        score_raw = rep["score_out_of_10"]
+        score_val = _safe_finite_number(score_raw)
+        if score_val is None or not (0.0 <= score_val <= 10.0):
+            incomplete_reasons.append(f"Persona '{pid}' invalid score_out_of_10={score_raw!r}")
         else:
-            scores.append(float(score))
+            scores.append(score_val)
 
         verdict = rep["verdict"]
-        if verdict not in VALID_VERDICTS:
+        if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
             incomplete_reasons.append(f"Persona '{pid}' invalid verdict={verdict!r} (allowed: {sorted(VALID_VERDICTS)})")
         else:
             verdict_counts[verdict] += 1
@@ -241,7 +246,7 @@ def evaluate_customer_lab(
                     continue
                 if not _is_nonempty_str(chk["prd_id"]):
                     incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] missing non-empty 'prd_id'")
-                if chk["status"] not in VALID_PRD_STATUS:
+                if not isinstance(chk["status"], str) or chk["status"] not in VALID_PRD_STATUS:
                     incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] invalid status={chk['status']!r}")
                 elif chk["status"] == "BUG":
                     prd_bug_count += 1
@@ -298,7 +303,7 @@ def evaluate_customer_lab(
                 )
                 continue
             sev = f["severity"]
-            if sev not in VALID_SEVERITIES:
+            if not isinstance(sev, str) or sev not in VALID_SEVERITIES:
                 incomplete_reasons.append(f"Persona '{pid}' findings[{idx}] invalid severity={sev!r}")
                 continue
             if not _is_nonempty_str(f["title"]):
@@ -379,10 +384,10 @@ def evaluate_customer_lab(
         blocker_reasons.append(f"{len(p1_findings)} P1 high finding(s)")
 
     total_expected = len(expected_personas)
-    buy_now_ratio = round(buy_now_count / total_expected, 4) if total_expected else 0.0
-    if not incomplete_reasons and buy_now_ratio < min_buy_now_ratio:
+    buy_now_ratio_display = round(buy_now_count / total_expected, 4) if total_expected else 0.0
+    if not incomplete_reasons and total_expected and Fraction(buy_now_count, total_expected) < min_buy_now_frac:
         blocker_reasons.append(
-            f"BUY_NOW ratio {buy_now_count}/{total_expected} ({buy_now_ratio:.0%}) below threshold {min_buy_now_ratio:.0%}"
+            f"BUY_NOW ratio {buy_now_count}/{total_expected} ({buy_now_count / total_expected:.2%}) below threshold {min_buy_now_ratio:.2%}"
         )
 
     avg_score = round(sum(scores) / len(scores), 2) if scores else 0.0
@@ -405,7 +410,7 @@ def evaluate_customer_lab(
         "personas_received": len(seen_personas),
         "avg_score": avg_score,
         "buy_now_count": buy_now_count,
-        "buy_now_ratio": buy_now_ratio,
+        "buy_now_ratio": buy_now_ratio_display,
         "min_buy_now_ratio": min_buy_now_ratio,
         "verdict_counts": verdict_counts,
         "p0_count": len(p0_findings),

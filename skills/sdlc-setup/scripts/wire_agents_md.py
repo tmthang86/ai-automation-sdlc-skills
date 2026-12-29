@@ -35,11 +35,11 @@ ALL_FRAMEWORKS: Tuple[str, ...] = (
     "virtual-customer-lab",
 )
 
-# Strict valid marker patterns
-START_RE = re.compile(r"<!--\s*SDLC-SKILLS:START(?:\s+frameworks=([a-z0-9,-]+))?\s*-->")
-END_RE = re.compile(r"<!--\s*SDLC-SKILLS:END\s*-->")
-# Broad detector catching malformed/partial/damaged SDLC-SKILLS marker fragments anywhere in the file!
-ANY_MARKER_RE = re.compile(r"<!--\s*SDLC-SKILLS\b[^\n]*", re.IGNORECASE)
+# Strict valid marker patterns MUST occupy their own lines!
+START_RE = re.compile(r"^[ \t]*<!--\s*SDLC-SKILLS:START(?:\s+frameworks=([a-z0-9,-]+))?\s*-->[ \t]*$", re.MULTILINE)
+END_RE = re.compile(r"^[ \t]*<!--\s*SDLC-SKILLS:END\s*-->[ \t]*$", re.MULTILINE)
+# Prefix detector counts EVERY SDLC-SKILLS marker fragment independently (even multiple on the same line!)
+ANY_MARKER_RE = re.compile(r"<!--\s*SDLC-SKILLS\b", re.IGNORECASE)
 
 MAX_MANAGED_BLOCK_BYTES = 1800
 MAX_RECOMMENDED_BYTES = 16000
@@ -338,8 +338,12 @@ def wire_repo(
             if create_symlink:
                 pending_symlink = (claude_md, "AGENTS.md")
 
-    # Stage 2: Resolve final framework list and preserved project name.
-    effective_project = project_name or (str(existing_cfg.get("project") or "") if existing_cfg else "")
+    # Stage 2: Resolve final framework list and a SINGLE effective project name (ensuring 1st-run byte idempotence!).
+    effective_project = (
+        project_name
+        or (str(existing_cfg.get("project") or "") if existing_cfg else "")
+        or repo_real.name
+    )
     if remove_all:
         final_fws: List[str] = []
     elif add_frameworks or remove_frameworks:

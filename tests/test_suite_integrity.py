@@ -117,10 +117,25 @@ class SuiteIntegrityTests(unittest.TestCase):
             self.assertNotEqual(r_un_for.returncode, 0)
             self.assertTrue((foreign / "CUSTOM.md").is_file())
 
-            # 3b. Forged empty/mismatched ownership marker & foreign symlink containing repo name substring MUST be refused (R2-F07)!
+            # 3b. Forged empty/mismatched/symlinked/extra-newline ownership marker & foreign symlink MUST be refused (R2-F07, R3-F11)!
             (foreign / ".ai-automation-sdlc-skills-owner").write_text("owner=other\nskill=lean-sdlc\n", encoding="utf-8")
             r_forged = subprocess.run(["bash", str(INSTALL_SH), "--uninstall", "--only", "lean-sdlc"], env=env, capture_output=True, text=True)
             self.assertNotEqual(r_forged.returncode, 0)
+            self.assertTrue((foreign / "CUSTOM.md").is_file())
+
+            # Extra trailing newline in ownership marker MUST fail exact byte check (R3-F11)
+            (foreign / ".ai-automation-sdlc-skills-owner").write_text("owner=ai-automation-sdlc-skills\nskill=lean-sdlc\n\n", encoding="utf-8")
+            r_nl = subprocess.run(["bash", str(INSTALL_SH), "--uninstall", "--only", "lean-sdlc"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_nl.returncode, 0)
+            self.assertTrue((foreign / "CUSTOM.md").is_file())
+
+            # Symlinked ownership marker MUST be refused (R3-F11)
+            real_marker = fake_home / "real_marker.txt"
+            real_marker.write_text("owner=ai-automation-sdlc-skills\nskill=lean-sdlc\n", encoding="utf-8")
+            (foreign / ".ai-automation-sdlc-skills-owner").unlink()
+            (foreign / ".ai-automation-sdlc-skills-owner").symlink_to(real_marker)
+            r_symm = subprocess.run(["bash", str(INSTALL_SH), "--uninstall", "--only", "lean-sdlc"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_symm.returncode, 0)
             self.assertTrue((foreign / "CUSTOM.md").is_file())
 
             decoy_root = fake_home / "fake-ai-automation-sdlc-skills" / "skills" / "zero-touch-qa"

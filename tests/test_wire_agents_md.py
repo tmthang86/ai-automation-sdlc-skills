@@ -95,6 +95,26 @@ class WireAgentsMdTests(unittest.TestCase):
                 # File MUST remain byte-identical!
                 self.assertEqual(agents.read_text(encoding="utf-8"), raw)
 
+            # R3-F10: same-line valid START + damaged END + KEEP ME + valid END MUST fail closed!
+            same_line_case = (
+                "<!-- SDLC-SKILLS:START --> <!-- SDLC-SKILLS:END damaged\n"
+                "KEEP ME\n"
+                "<!-- SDLC-SKILLS:END -->\n"
+            )
+            agents.write_text(same_line_case, encoding="utf-8")
+            with self.assertRaises(wam.WireError):
+                wam.wire_repo(repo, frameworks=["lean-sdlc"])
+            self.assertEqual(agents.read_text(encoding="utf-8"), same_line_case)
+
+            # R3-F22: initial wiring with NO --project-name MUST be 100% byte-idempotent on immediate re-run!
+            repo_idem = Path(td) / "idem_fresh"
+            repo_idem.mkdir()
+            wam.wire_repo(repo_idem, frameworks=["lean-sdlc"])
+            first_bytes = (repo_idem / "AGENTS.md").read_bytes()
+            r2 = wam.wire_repo(repo_idem, frameworks=["lean-sdlc"])
+            self.assertEqual((repo_idem / "AGENTS.md").read_bytes(), first_bytes)
+            self.assertFalse(r2["updated_files"][0]["changed"])
+
     def test_corrupt_or_escaping_sdlc_config_fails_before_any_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:
             # 1. Corrupt .sdlc/config.json MUST raise WireError BEFORE creating AGENTS.md or CLAUDE.md (F10)

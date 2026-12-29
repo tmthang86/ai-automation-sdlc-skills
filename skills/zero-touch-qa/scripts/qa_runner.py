@@ -155,6 +155,8 @@ def validate_manifest(manifest: Any, repo_root: Path) -> List[str]:
                 continue
             _check_unknown_keys(lspec, LAYER_KEYS, f"layers.{lname}", errors)
             _check_optional_bool(lspec, "shell", f"layers.{lname}", errors)
+            if "description" in lspec and not isinstance(lspec["description"], str):
+                errors.append(f"Layer '{lname}'.description must be a string")
             cmd = lspec.get("command")
             if isinstance(cmd, str):
                 if not cmd.strip():
@@ -168,18 +170,19 @@ def validate_manifest(manifest: Any, repo_root: Path) -> List[str]:
                 fa = lspec["fast_args"]
                 if not isinstance(fa, str) and not (isinstance(fa, list) and all(isinstance(x, str) for x in fa)):
                     errors.append(f"Layer '{lname}'.fast_args must be a string or array of strings")
-            tsec = lspec.get("timeout_sec", 1800)
-            if not isinstance(tsec, int) or isinstance(tsec, bool) or tsec < 1:
-                errors.append(f"Layer '{lname}'.timeout_sec must be an integer >= 1")
-            env_map = lspec.get("env")
-            if env_map is not None and (
-                not isinstance(env_map, dict)
-                or not all(isinstance(k, str) and isinstance(v, str) for k, v in env_map.items())
-            ):
-                errors.append(f"Layer '{lname}'.env must map strings to strings")
+            if "timeout_sec" in lspec:
+                tsec = lspec["timeout_sec"]
+                if not isinstance(tsec, int) or isinstance(tsec, bool) or tsec < 1:
+                    errors.append(f"Layer '{lname}'.timeout_sec must be an integer >= 1")
+            if "env" in lspec:
+                env_map = lspec["env"]
+                if not isinstance(env_map, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in env_map.items()
+                ):
+                    errors.append(f"Layer '{lname}'.env must map strings to strings")
 
-    profiles = manifest.get("profiles")
-    if profiles is not None:
+    if "profiles" in manifest:
+        profiles = manifest["profiles"]
         if not isinstance(profiles, dict):
             errors.append("'profiles' must be an object")
         else:
@@ -195,16 +198,16 @@ def validate_manifest(manifest: Any, repo_root: Path) -> List[str]:
                 _check_optional_bool(pspec, "require_auditors", f"profiles.{pname}", errors)
                 _check_optional_bool(pspec, "require_clean_tree", f"profiles.{pname}", errors)
                 pl = pspec.get("layers")
-                if not isinstance(pl, list) or not pl:
-                    errors.append(f"Profile '{pname}' must define a non-empty 'layers' array")
+                if not isinstance(pl, list) or not pl or not all(isinstance(item, str) and item.strip() for item in pl):
+                    errors.append(f"Profile '{pname}' must define a non-empty 'layers' array of strings")
                 else:
                     for item in pl:
-                        mapped = LAYER_ALIASES.get(str(item).lower(), str(item))
+                        mapped = LAYER_ALIASES.get(item.lower(), item)
                         if mapped not in layer_names:
                             errors.append(f"Profile '{pname}' references undefined layer '{item}'")
 
-    groups = manifest.get("auditor_groups", [])
-    if not isinstance(groups, list):
+    groups = manifest.get("auditor_groups", []) if "auditor_groups" in manifest else []
+    if "auditor_groups" in manifest and not isinstance(manifest["auditor_groups"], list):
         errors.append("'auditor_groups' must be an array")
     else:
         seen_ids: set[str] = set()
@@ -226,16 +229,26 @@ def validate_manifest(manifest: Any, repo_root: Path) -> List[str]:
             pats = grp.get("screenshot_patterns")
             if not isinstance(pats, list) or not pats or not all(isinstance(p, str) and p.strip() for p in pats):
                 errors.append(f"Auditor group {gid!r} must have non-empty 'screenshot_patterns'")
+            if "focus_checks" in grp:
+                fc = grp["focus_checks"]
+                if not isinstance(fc, list) or not all(isinstance(x, str) and x.strip() for x in fc):
+                    errors.append(f"Auditor group {gid!r}.focus_checks must be an array of non-empty strings")
 
-    mcp_cfg = manifest.get("mcp_sensors")
-    if mcp_cfg is not None:
+    if "mcp_sensors" in manifest:
+        mcp_cfg = manifest["mcp_sensors"]
         if not isinstance(mcp_cfg, dict):
             errors.append("'mcp_sensors' must be an object")
         else:
             _check_unknown_keys(mcp_cfg, MCP_KEYS, "mcp_sensors", errors)
+            if "notes" in mcp_cfg and not isinstance(mcp_cfg["notes"], str):
+                errors.append("mcp_sensors.notes must be a string")
+            if "optional_exploratory_servers" in mcp_cfg:
+                srvs = mcp_cfg["optional_exploratory_servers"]
+                if not isinstance(srvs, list) or not all(isinstance(x, str) and x.strip() for x in srvs):
+                    errors.append("mcp_sensors.optional_exploratory_servers must be an array of non-empty strings")
 
-    conv = manifest.get("convergence")
-    if conv is not None:
+    if "convergence" in manifest:
+        conv = manifest["convergence"]
         if not isinstance(conv, dict):
             errors.append("'convergence' must be an object")
         else:
@@ -245,9 +258,9 @@ def validate_manifest(manifest: Any, repo_root: Path) -> List[str]:
                 mi = conv["max_iterations"]
                 if not isinstance(mi, int) or isinstance(mi, bool) or mi < 1:
                     errors.append("convergence.max_iterations must be an integer >= 1")
-            sevs = conv.get("fail_on_severities")
-            if sevs is not None:
-                if not isinstance(sevs, list) or not sevs or not all(s in VALID_SEVERITIES for s in sevs):
+            if "fail_on_severities" in conv:
+                sevs = conv["fail_on_severities"]
+                if not isinstance(sevs, list) or not sevs or not all(isinstance(s, str) and s in VALID_SEVERITIES for s in sevs):
                     errors.append(f"convergence.fail_on_severities must be a non-empty subset of {sorted(VALID_SEVERITIES)}")
 
     return errors
@@ -342,8 +355,8 @@ def collect_screenshots_safe(
                 continue
             if _is_within(real_p, report_real):
                 continue
-            if fresh_since_ts is not None and real_p.stat().st_mtime < (fresh_since_ts - 0.5):
-                continue  # Reject stale screenshots from older commits!
+            if fresh_since_ts is not None and real_p.stat().st_mtime < fresh_since_ts:
+                continue  # Strict mtime >= run_start: reject stale screenshots from older commits!
             found.add(str(real_p.relative_to(repo_real)))
     return sorted(found)
 
@@ -538,6 +551,16 @@ def _publish_lock(report_dir: Path) -> Iterator[None]:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
+def _is_managed_latest_path(custom_report: Path, report_dir: Path) -> bool:
+    """Detect whether custom_report targets any managed latest-*-summary.json or .latest-runs.json file."""
+    rdir_real = Path(os.path.realpath(str(report_dir)))
+    cust_real = Path(os.path.realpath(str(custom_report)))
+    if cust_real.parent != rdir_real:
+        return False
+    name = cust_real.name
+    return name == ".latest-runs.json" or (name.startswith("latest-") and name.endswith("-summary.json"))
+
+
 def _publish_summary_serialized(
     summary: Dict[str, Any],
     *,
@@ -549,8 +572,6 @@ def _publish_summary_serialized(
 ) -> None:
     """Serialize latest-pointer publication so overlapping older runs NEVER overwrite newer ones."""
     re_env.atomic_write_json(run_summary_path, summary)
-    if custom_report is not None:
-        re_env.atomic_write_json(custom_report, summary)
 
     run_id = summary["run_id"]
     with _publish_lock(report_dir):
@@ -573,6 +594,19 @@ def _publish_summary_serialized(
             re_env.atomic_write_json(report_dir / f"latest-{profile_name}-summary.json", summary)
         if idx.get("__qa__") == run_id:
             re_env.atomic_write_json(report_dir / "latest-qa-summary.json", summary)
+
+        if custom_report is not None:
+            # If custom_report resolves to a managed latest-summary file, obey the locked ownership check!
+            if _is_managed_latest_path(custom_report, report_dir):
+                cust_real = Path(os.path.realpath(str(custom_report)))
+                if cust_real.name == "latest-qa-summary.json":
+                    if idx.get("__qa__") == run_id:
+                        re_env.atomic_write_json(cust_real, summary)
+                elif cust_real.name == f"latest-{profile_name}-summary.json":
+                    if idx.get(profile_name) == run_id:
+                        re_env.atomic_write_json(cust_real, summary)
+            else:
+                re_env.atomic_write_json(custom_report, summary)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -618,6 +652,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"valid": False, "errors": ["Zero layers selected"]}, indent=2), file=sys.stderr)
         return 2
 
+    if args.allow_stale_screenshots and profile_name in ("merge", "release"):
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "errors": [f"--allow-stale-screenshots is forbidden for authoritative profile '{profile_name}'"],
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
     if args.validate_only:
         print(
             json.dumps(
@@ -641,6 +688,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     (run_dir / "screenshots").mkdir(parents=True, exist_ok=True)
     run_summary_path = run_dir / "summary.json"
     custom_report = Path(args.report).resolve() if args.report else None
+    if custom_report is not None and _is_managed_latest_path(custom_report, report_dir):
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "errors": [
+                        f"--report cannot target managed latest-summary file {custom_report.name}; "
+                        f"qa_runner publishes managed summaries automatically under lock."
+                    ],
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
     run_wall_start = time.time()
 
     git_ok, head_sha_start, tree_clean_start, git_detail = re_env.inspect_git_state(repo_root)
@@ -666,6 +728,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "platform": manifest["platform"],
         "profile": profile_name,
         "fast": bool(args.fast),
+        "allow_stale_screenshots": bool(args.allow_stale_screenshots),
         "allow_fast": bool(profile_cfg.get("allow_fast", False)),
         "require_auditors": require_auditors,
         "require_clean_tree": bool(profile_cfg.get("require_clean_tree", True)),

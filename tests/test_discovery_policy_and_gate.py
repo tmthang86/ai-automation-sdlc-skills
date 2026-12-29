@@ -75,16 +75,32 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
         self.assertFalse(dp.evaluate_request("POST", "/api/users/wipe", cfg)[0])
         self.assertFalse(dp.evaluate_request("DELETE", "/api/auth/login", cfg)[0])
 
-        # Production mode forbidden EVEN for click-only plans (R2-F09)!
+        # Production mode & non-allowlisted base_url forbidden in BOTH validate_plan AND evaluate_action (Opus P2-6, R3-F12)!
         prod_cfg = {**cfg, "environment": {**cfg["environment"], "mode": "production"}}
         self.assertFalse(dp.check_origin("http://localhost:3000/", prod_cfg)[0])
         ok_prod_plan, det_prod_plan = dp.validate_plan({"steps": [{"op": "click", "name": "Display settings"}]}, prod_cfg)
         self.assertFalse(ok_prod_plan, det_prod_plan)
 
+        bad_base_cfg = {
+            **cfg,
+            "environment": {
+                "mode": "staging",
+                "base_url": "https://prod.example.com",
+                "allowed_hosts": ["localhost"],
+            },
+        }
+        self.assertFalse(dp.evaluate_action({"op": "click", "name": "Open"}, bad_base_cfg)[0])
+        self.assertFalse(dp.validate_plan({"steps": [{"op": "click", "name": "Open"}]}, bad_base_cfg)[0])
+
+        # Backslash and userinfo URL host-split bypasses MUST be blocked (Opus P2-7)!
+        self.assertFalse(dp.check_origin(r"http://evil.com\@localhost/", cfg)[0])
+        self.assertFalse(dp.check_origin("http://evil.com@localhost/", cfg)[0])
+
         # Exported JS policy contains zero Python-only `(?i)` inline groups and exports NFC normalization
         js_pol = dp.export_js_policy(cfg)
         self.assertNotIn("(?i)", json.dumps(js_pol))
         self.assertEqual(js_pol["unicode_normalization"], "NFC")
+        self.assertTrue(js_pol["reject_backslashes"])
 
     def test_gate_fail_closed_dot_watch_paths_reservation_and_recurrence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -132,11 +148,19 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
 
             gc.finalize_run(state_file, run_id=res_a1["run_id"], head_sha=sha1, outcome="completed", now_ts=t0 + 60)
 
-            # 4b. Quota-shed run at 85% (enhancement excluded) MUST NOT advance last_weekly_ts (F12 / R2-F17)!
+            # 4b. Quota-shed run at 85% (enhancement excluded): BOTH evaluate_gate AND acquire_run report weekly_due=False,
+            # and finalize_run refuses --mark-weekly or omitted head_sha (Opus P3-2, R3-F17)!
             state_q = root / "quota_shed.json"
+            c_ev, r_ev = gc.evaluate_gate(repo=repo, state_file=state_q, quota_raw=85, now_ts=t0)
+            self.assertEqual(c_ev, gc.EXIT_RUN)
+            self.assertFalse(r_ev["weekly_due"])
             c_qs, r_qs = gc.acquire_run(repo=repo, state_file=state_q, quota_raw=85, now_ts=t0)
             self.assertEqual(c_qs, gc.EXIT_RUN)
             self.assertFalse(r_qs["weekly_due"])
+            with self.assertRaises(ValueError):
+                gc.finalize_run(state_q, run_id=r_qs["run_id"], head_sha="", outcome="completed", now_ts=t0 + 20)
+            with self.assertRaises(ValueError):
+                gc.finalize_run(state_q, run_id=r_qs["run_id"], head_sha=sha1, mark_weekly=True, outcome="completed", now_ts=t0 + 25)
             st_qs = gc.finalize_run(state_q, run_id=r_qs["run_id"], head_sha=sha1, outcome="completed", now_ts=t0 + 30)
             self.assertNotIn("last_weekly_ts", st_qs)
 
@@ -182,17 +206,33 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
             # `enh:a` was later APPROVED -> only `enh:b` remains suppressed!
             self.assertEqual([d["key"] for d in summ["rejected_or_deferred_memory"]], ["enh:b"])
 
-            # Weekly enhancement cap enforced transactionally via reserve-enhancements + mark-triaged (R2-F18)
+            # Weekly enhancement cap enforced transactionally via durable reserve-enhancements + mark-triaged (R3-F13, Opus P3-3)
+            # Test JSONL missing trailing newline does NOT corrupt appended reservation!
+            inbox.write_text(inbox.read_text(encoding="utf-8").rstrip("\n"), encoding="utf-8")
             r_enh1 = gc.reserve_enhancements(inbox, count=2, run_id="run-1", max_enhancements_per_week=2, now_ts=t0)
+            # Even 2000s later (past old 1800s window), unresolved reservation STILL holds capacity for the 7-day window!
+            self.assertEqual(gc.summarize_untriaged(inbox, max_enhancements_per_week=2, now_ts=t0 + 2000)["enhancements_remaining_this_week"], 0)
+            # Reconciling with empty filed_enhancements WITHOUT release_unused=True MUST fail!
+            with self.assertRaises(ValueError):
+                gc.append_triage_mark(
+                    inbox,
+                    triaged_obs_ids=["o1"],
+                    filed_enhancements=[],
+                    reservation_id=r_enh1["reservation_id"],
+                    run_id="run-1",
+                    max_enhancements_per_week=2,
+                    now_ts=t0 + 5,
+                )
             # Concurrent judge attempting another reservation MUST fail before filing external issues!
             with self.assertRaises(ValueError):
                 gc.reserve_enhancements(inbox, count=1, run_id="run-2", max_enhancements_per_week=2, now_ts=t0 + 5)
-            # Reconciling reservation via mark-triaged succeeds cleanly!
+            # Reconciling reservation via mark-triaged with matching run_id succeeds cleanly!
             gc.append_triage_mark(
                 inbox,
                 triaged_obs_ids=["o1"],
                 filed_enhancements=["#1", "#2"],
                 reservation_id=r_enh1["reservation_id"],
+                run_id="run-1",
                 max_enhancements_per_week=2,
                 now_ts=t0 + 10,
             )
@@ -201,7 +241,8 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
 
     def test_run_discovery_sh_dry_run_isolation_and_corrupt_config_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
+            repo = Path(td) / "repo"
+            repo.mkdir()
             _init_git_repo(repo)
             wrapper = DISC_SCRIPTS / "run_discovery.sh"
 
@@ -257,6 +298,39 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
             st_after = json.loads((repo / ".discovery/state/last_run.json").read_text(encoding="utf-8"))
             self.assertEqual(st_after["last_outcome"], "failed")
             self.assertNotIn("last_sha", st_after)
+
+            # 5. Staging an already-dirty file changes index -> MUST trigger SECURITY VIOLATION (R3-F18)!
+            mock_claude.write_text("#!/usr/bin/env bash\ngit add src/app.ts\nexit 0\n", encoding="utf-8")
+            (repo / ".discovery/state/last_run.json").unlink()
+            r_stage = subprocess.run(
+                ["bash", str(wrapper), "--repo", str(repo), "--harness", "claude", "--no-quota-check"],
+                env=mock_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_stage.returncode, 3, f"Expected exit 3 on git add tamper, got {r_stage.returncode}: {r_stage.stderr}")
+            self.assertIn("SECURITY VIOLATION", r_stage.stderr)
+
+            # 6. Sibling Lean SDLC worktree committing on another branch MUST NOT false-trigger SECURITY VIOLATION (Opus P2-5)!
+            subprocess.run(["git", "-C", str(repo), "reset", "-q", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--", "src/app.ts"], check=True)
+            sib_wt = Path(td) / "sibling-wt"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "sib-branch", str(sib_wt)], check=True)
+            mock_claude.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"echo 'sib' > {sib_wt}/sib.txt\n"
+                f"git -C {sib_wt} add sib.txt && git -C {sib_wt} commit -q -m 'sib commit'\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            (repo / ".discovery/state/last_run.json").unlink()
+            r_sib = subprocess.run(
+                ["bash", str(wrapper), "--repo", str(repo), "--harness", "claude", "--no-quota-check"],
+                env=mock_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_sib.returncode, 0, f"Sibling worktree commit should NOT fail discovery: {r_sib.stderr}")
 
 
 if __name__ == "__main__":

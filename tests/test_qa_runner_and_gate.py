@@ -60,12 +60,15 @@ class QaRunnerAndGateTests(unittest.TestCase):
                     }
                 },
                 "auditor_groups": [{"id": "../bad/id", "title": "Bad", "screenshot_patterns": ["*.png"]}],
+                "mcp_sensors": {"notes": False, "optional_exploratory_servers": 42},  # R3-F15!
             }
             errs = qr.validate_manifest(bad_manifest, repo)
             joined = " ".join(errs)
             self.assertIn("allow_fast", joined)
             self.assertIn("unknown key", joined)
-            self.assertGreaterEqual(len(errs), 6)
+            self.assertIn("mcp_sensors.notes", joined)
+            self.assertIn("optional_exploratory_servers", joined)
+            self.assertGreaterEqual(len(errs), 8)
 
             # `--layers` MUST override `--profile` consistently with --help (Opus P3)
             good = {
@@ -212,6 +215,121 @@ class QaRunnerAndGateTests(unittest.TestCase):
             ok_good, det_good = qmg.evaluate_merge_gate(merge_summary_path, repo_root=repo)
             self.assertTrue(ok_good, det_good)
 
+            # 4b. R3-F06: Report trying to weaken convergence.fail_on_severities to ["P3"] MUST NOT hide a P0 finding!
+            tampered_summary = dict(summary)
+            tampered_summary["convergence"] = {"fail_on_severities": ["P3"]}
+            tampered_path = repo / "dist/qa-reports/tampered-summary.json"
+            tampered_path.write_text(json.dumps(tampered_summary), encoding="utf-8")
+            (aud_dir / "shell.json").write_text(
+                json.dumps(
+                    {
+                        "auditor": "shell",
+                        "run_id": run_id,
+                        "commit_sha": head_sha,
+                        "status": "PASS",
+                        "checked_artifacts": ["shell-sheet-1.png"],
+                        "findings": [
+                            {
+                                "id": "P0-1",
+                                "severity": "P0",
+                                "category": "crash",
+                                "screen": "home",
+                                "element_id": None,
+                                "description": "App crashes on launch",
+                                "evidence_path": "shell-sheet-1.png",
+                                "repro_steps": ["open"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_p0, det_p0 = qmg.evaluate_merge_gate(tampered_path, repo_root=repo)
+            self.assertFalse(ok_p0, "Report-controlled fail_on_severities must NEVER hide P0 finding!")
+            self.assertEqual(len(det_p0["blocking_findings"]), 1)
+
+            # 4c. R3-F07 / Opus P2-4: Old-run path with same basename MUST be rejected!
+            (aud_dir / "shell.json").write_text(
+                json.dumps(
+                    {
+                        "auditor": "shell",
+                        "run_id": run_id,
+                        "commit_sha": head_sha,
+                        "status": "PASS",
+                        "checked_artifacts": ["dist/qa-reports/runs/OLD-RUN/contact-sheets/shell-sheet-1.png"],
+                        "findings": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_old_art, det_old_art = qmg.evaluate_merge_gate(merge_summary_path, repo_root=repo)
+            self.assertFalse(ok_old_art)
+            self.assertIn("not belonging to run", " ".join(det_old_art["reasons"]))
+
+            # Restore clean shell.json
+            (aud_dir / "shell.json").write_text(
+                json.dumps(
+                    {
+                        "auditor": "shell",
+                        "run_id": run_id,
+                        "commit_sha": head_sha,
+                        "status": "PASS",
+                        "checked_artifacts": ["shell-sheet-1.png"],
+                        "findings": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 4d. R3-F08 / R3-F09: --allow-stale-screenshots forbidden on merge, --report targeting managed latest rejected!
+            self.assertEqual(
+                qr.main(["--manifest", str(manifest_path), "--profile", "merge", "--allow-stale-screenshots"]),
+                2,
+            )
+            self.assertEqual(
+                qr.main(["--manifest", str(manifest_path), "--profile", "merge", "--report", str(merge_summary_path)]),
+                2,
+            )
+
+            # 4e. Opus P2-3 / R3-F16: Profile using layer alias ("spec") succeeds in BOTH runner and gate!
+            alias_manifest = {
+                "schema_version": "2.1",
+                "project": "AliasDemo",
+                "platform": "cli-api",
+                "report_dir": "dist/qa-reports",
+                "layers": {"spec_gate": {"command": [sys.executable, "-c", "print('ok')"]}},
+                "profiles": {"merge": {"layers": ["spec"], "allow_fast": False, "require_auditors": False, "require_clean_tree": True}},
+            }
+            alias_m_path = repo / "qa-alias.json"
+            alias_m_path.write_text(json.dumps(alias_manifest), encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "qa-alias.json"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add alias manifest"], check=True)
+            self.assertEqual(qr.main(["--manifest", str(alias_m_path), "--profile", "merge"]), 0)
+            ok_alias, det_alias = qmg.evaluate_merge_gate(
+                repo / "dist/qa-reports/latest-merge-summary.json", repo_root=repo, manifest_path=alias_m_path
+            )
+            self.assertTrue(ok_alias, det_alias)
+            # Re-run original merge manifest on new HEAD so step 5 check stays aligned
+            self.assertEqual(qr.main(["--manifest", str(manifest_path), "--profile", "merge", "--compose-sheets"]), 0)
+            summary = json.loads(merge_summary_path.read_text(encoding="utf-8"))
+            run_id = summary["run_id"]
+            head_sha = summary["commit_sha"]
+            aud_dir = Path(summary["auditor_dir"])
+            for gname in ("shell", "modals"):
+                (aud_dir / f"{gname}.json").write_text(
+                    json.dumps(
+                        {
+                            "auditor": gname,
+                            "run_id": run_id,
+                            "commit_sha": head_sha,
+                            "status": "PASS",
+                            "checked_artifacts": [f"{gname}-sheet-1.png"],
+                            "findings": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
             # 5. Fast & dirty report MUST be REFUSED by default merge gate (F4 / R2-F03)!
             (repo / "README.md").write_text("# Dirty edit\n", encoding="utf-8")
             rc_fast = qr.main(["--manifest", str(manifest_path), "--profile", "fast", "--fast"])
@@ -255,12 +373,37 @@ class QaRunnerAndGateTests(unittest.TestCase):
         self.assertEqual(qmg.inspect_merge_commands("git merge-base main HEAD"), [])
         self.assertEqual(qmg.inspect_merge_commands('git commit -m "avoid git merge issues"'), [])
 
-        # Complex shell forms (F2 / R2-F02)
+        # Complex shell forms (Opus F2, P1-2, P2-1, P2-2 + Astra R2-F02, R3-F02)
         self.assertEqual(qmg.inspect_merge_commands("echo hi\ngit merge feat/x")[0]["refs"], ["feat/x"])
         self.assertEqual(qmg.inspect_merge_commands("(git merge feat/x)")[0]["refs"], ["feat/x"])
         self.assertEqual(qmg.inspect_merge_commands("bash -c 'git merge feat/x'")[0]["refs"], ["feat/x"])
         self.assertEqual(qmg.inspect_merge_commands('eval "git merge feat/x"')[0]["refs"], ["feat/x"])
         self.assertEqual(qmg.inspect_merge_commands("if true; then gh pr merge 42; fi")[0]["pr_ref"], "42")
+        self.assertEqual(qmg.inspect_merge_commands("git fetch origin # sync\ngh pr merge 12 --squash")[0]["pr_ref"], "12")
+        self.assertEqual(qmg.inspect_merge_commands("echo issue#12 && git merge feat")[0]["refs"], ["feat"])
+        self.assertEqual(qmg.inspect_merge_commands("git -C /p \\\n merge feat")[0]["refs"], ["feat"])
+        m_ml_pr = qmg.inspect_merge_commands("gh pr merge 12 \\\n --squash \\\n --match-head-commit abc1234")[0]
+        self.assertEqual(m_ml_pr["match_head_commit"], "abc1234")
+        # Command substitutions inside double quotes & backticks detected and marked context_tainted!
+        m_sub = qmg.inspect_merge_commands('echo "$(git merge topic)"')[0]
+        self.assertEqual(m_sub["refs"], ["topic"])
+        self.assertTrue(m_sub["context_tainted"])
+        m_bt = qmg.inspect_merge_commands("X=`git merge feat`")[0]
+        self.assertEqual(m_bt["refs"], ["feat"])
+        self.assertTrue(m_bt["context_tainted"])
+        # `-m --abort` is NOT an abort flag; `-S` does NOT swallow `--no-ff`!
+        self.assertEqual(qmg.inspect_merge_commands("git merge -m --abort topic")[0]["refs"], ["topic"])
+        self.assertEqual(qmg.inspect_merge_commands("git merge --ff-only -S --no-ff topic")[0]["ff_mode"], "no-ff")
+        # Redirections stripped cleanly (Opus P2-2)
+        self.assertEqual(qmg.inspect_merge_commands("git merge --ff-only feat 2>&1")[0]["refs"], ["feat"])
+        self.assertEqual(qmg.inspect_merge_commands("git merge main 2>/dev/null")[0]["refs"], ["main"])
+        # Additional wrappers (timeout, nice, xargs) + dynamic `gh api` paths (Opus P2-1, R3-F02)
+        self.assertEqual(qmg.inspect_merge_commands("timeout 60 git merge feat")[0]["refs"], ["feat"])
+        self.assertEqual(qmg.inspect_merge_commands("nice -n 5 git merge feat")[0]["refs"], ["feat"])
+        self.assertEqual(qmg.inspect_merge_commands("echo feat | xargs git merge")[0]["kind"], "git_merge")
+        self.assertEqual(qmg.inspect_merge_commands("gh api -X PUT repos/o/r/pulls/$PR/merge")[0]["kind"], "gh_api_merge")
+        self.assertEqual(qmg.inspect_merge_commands("gh api -X POST repos/o/r/merges")[0]["kind"], "gh_api_merge")
+
         m_env = qmg.inspect_merge_commands("env GH_TOKEN=a gh pr merge 42 -R owner/repo --match-head-commit deadbeef")[0]
         self.assertEqual(m_env["gh_repo"], "owner/repo")
         self.assertEqual(m_env["match_head_commit"], "deadbeef")
@@ -277,7 +420,8 @@ class QaRunnerAndGateTests(unittest.TestCase):
 
         # Real git repo incoming-ref SHA verification + Antigravity real payload format (F1, F3, R2-F01)
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
+            repo = Path(td) / "repo"
+            repo.mkdir()
             main_sha = _init_git_repo(repo)
             manifest = {
                 "schema_version": "2.1",
@@ -303,7 +447,7 @@ class QaRunnerAndGateTests(unittest.TestCase):
             topic_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
             # On non-protected `topic`, Lean SDLC `--ff-only` and `git merge main` are ALLOWED!
-            for allowed_cmd in ("git merge --ff-only origin/rev", "git merge main"):
+            for allowed_cmd in ("git merge --ff-only origin/rev 2>&1", "git merge main 2>/dev/null"):
                 r_ok = subprocess.run(
                     [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "antigravity"],
                     input=json.dumps({"toolCall": {"args": {"CommandLine": allowed_cmd, "Cwd": str(repo)}}}),
@@ -313,8 +457,44 @@ class QaRunnerAndGateTests(unittest.TestCase):
                 self.assertEqual(r_ok.returncode, 0)
                 self.assertEqual(r_ok.stdout.strip(), "", f"Expected allow for {allowed_cmd}, got: {r_ok.stdout}")
 
-            # Switch back to protected `main`: `git merge topic` & `git merge --ff-only topic` MUST be DENIED!
+            # Opus P1-1 / Astra R3-F03: Chained branch switch onto protected `main` from `topic` MUST be DENIED!
+            for sneaky_cmd in (
+                "git checkout main && git merge --ff-only topic",
+                "git switch main && git merge --ff-only topic",
+            ):
+                r_snk = subprocess.run(
+                    [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "antigravity"],
+                    input=json.dumps({"toolCall": {"args": {"CommandLine": sneaky_cmd, "Cwd": str(repo)}}}),
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(r_snk.returncode, 0)
+                self.assertEqual(json.loads(r_snk.stdout)["decision"], "deny", f"Must deny chained switch: {sneaky_cmd}")
+
+            # Astra R3-F01: Truncated/malformed JSON payload MUST fail closed (DENY)!
+            r_trunc = subprocess.run(
+                [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "antigravity"],
+                input='{"toolCall":{"args":{"CommandLine":"git merge topic"}}',
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(r_trunc.returncode, 0)
+            self.assertEqual(json.loads(r_trunc.stdout)["decision"], "deny")
+
+            # Opus P1-1: `cd <main-checkout> && git merge --ff-only topic` from a feature worktree MUST be DENIED!
+            wt_feat = Path(td) / "wt_feat"
             subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(wt_feat), "topic"], check=True)
+            r_cd = subprocess.run(
+                [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "antigravity"],
+                input=json.dumps({"toolCall": {"args": {"CommandLine": f"cd {repo} && git merge --ff-only topic", "Cwd": str(wt_feat)}}}),
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(r_cd.returncode, 0)
+            self.assertEqual(json.loads(r_cd.stdout)["decision"], "deny")
+
+            # Switch back to protected `main`: `git merge topic` & `git merge --ff-only topic` MUST be DENIED!
             for blocked_cmd in ("git merge topic", "git merge --ff-only topic"):
                 r_agy = subprocess.run(
                     [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "antigravity"],
@@ -337,23 +517,31 @@ class QaRunnerAndGateTests(unittest.TestCase):
             self.assertEqual(r_unex.returncode, 0)
             self.assertEqual(json.loads(r_unex.stdout)["decision"], "deny")
 
-            # Run QA on `topic` (with `main` as ancestor): now `git merge --no-ff topic` on `main` PASSES!
-            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "topic"], check=True)
-            self.assertEqual(qr.main(["--manifest", str(repo / "qa-engine.json"), "--profile", "merge"]), 0)
-            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
+            # Run QA on `topic` (in wt_feat, with `main` as ancestor): now `git merge --no-ff topic` on `main` (even from a subdir!) PASSES!
+            self.assertEqual(qr.main(["--manifest", str(wt_feat / "qa-engine.json"), "--profile", "merge"]), 0)
+            # Copy topic's passing summary to main's report dir to simulate shared CI report for topic_sha
+            (repo / "dist/qa-reports").mkdir(parents=True, exist_ok=True)
+            (repo / "dist/qa-reports/latest-merge-summary.json").write_text(
+                (wt_feat / "dist/qa-reports/latest-merge-summary.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            subdir = repo / "sub"
+            subdir.mkdir()
             r_pass = subprocess.run(
                 [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "antigravity"],
-                input=json.dumps({"toolCall": {"args": {"CommandLine": "git merge --no-ff topic", "Cwd": str(repo)}}}),
+                input=json.dumps({"toolCall": {"args": {"CommandLine": "git merge --no-ff topic", "Cwd": str(subdir)}}}),
                 text=True,
                 capture_output=True,
             )
             self.assertEqual(r_pass.returncode, 0)
-            self.assertEqual(r_pass.stdout.strip(), "", f"Expected allow after QA on topic, got: {r_pass.stdout}")
+            self.assertEqual(r_pass.stdout.strip(), "", f"Expected allow from repo subdir after QA on topic, got: {r_pass.stdout}")
 
-            # Advance `main` so `topic` diverges -> 3-way merge tree untested -> MUST DENY!
+            # Advance `main` so `topic` diverges -> 3-way merge tree untested -> MUST DENY (even via `git checkout main &&` or missing --batch-manifest)!
             (repo / "other.txt").write_text("main moved\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "other.txt"], check=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "main moved"], check=True)
+            new_main_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
             r_div = subprocess.run(
                 [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "claude"],
                 input=json.dumps({"tool_input": {"command": "git merge --no-ff topic"}, "cwd": str(repo)}),
@@ -363,10 +551,41 @@ class QaRunnerAndGateTests(unittest.TestCase):
             self.assertEqual(r_div.returncode, 2)
             self.assertIn("not an ancestor", json.loads(r_div.stderr)["hookSpecificOutput"]["permissionDecisionReason"])
 
-            # Verified --batch-manifest allows landing constituent PR tested on batch_sha (F14)
-            bm_path = repo / "batch-manifest.json"
+            # Opus P1-1: Diverged `main` via `git checkout main && git merge --no-ff topic` from `wt_feat` MUST DENY!
+            r_div_co = subprocess.run(
+                [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "claude"],
+                input=json.dumps({"tool_input": {"command": f"cd {repo} && git checkout main && git merge --no-ff topic"}, "cwd": str(wt_feat)}),
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(r_div_co.returncode, 2)
+
+            # Opus P1-3 / Astra R3-F04: `--batch-manifest missing.json` MUST NOT disable ancestry check!
+            r_bm_missing = subprocess.run(
+                [
+                    sys.executable,
+                    str(QA_SCRIPTS / "qa_merge_gate.py"),
+                    "--hook-stdin",
+                    "--hook-format",
+                    "claude",
+                    "--batch-manifest",
+                    "missing.json",
+                ],
+                input=json.dumps({"tool_input": {"command": "git merge --no-ff topic"}, "cwd": str(repo)}),
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(r_bm_missing.returncode, 2)
+
+            # Real verified Wave Batch commit tested on combined batch_sha allows landing constituent PR `topic` onto `new_main_sha`!
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "batch-wave"], check=True)
+            subprocess.run(["git", "-C", str(repo), "merge", "-q", "--no-ff", "topic", "-m", "wave batch"], check=True)
+            batch_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            self.assertEqual(qr.main(["--manifest", str(repo / "qa-engine.json"), "--profile", "merge"]), 0)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
+            bm_path = Path(td) / "batch-manifest.json"
             bm_path.write_text(
-                json.dumps({"base_sha": main_sha, "batch_sha": topic_sha, "pr_heads": [{"pr": 42, "sha": topic_sha}]}),
+                json.dumps({"base_sha": new_main_sha, "batch_sha": batch_sha, "pr_heads": [{"pr": 42, "sha": topic_sha}]}),
                 encoding="utf-8",
             )
             r_bm = subprocess.run(
@@ -385,17 +604,25 @@ class QaRunnerAndGateTests(unittest.TestCase):
             )
             self.assertEqual(r_bm.returncode, 0, r_bm.stderr)
 
-            # Mock `gh` CLI to test gh pr merge requiring --match-head-commit (R2-F02)
-            fake_bin = repo / "fake_bin"
+            # Mock `gh` CLI: test gh pr merge requiring --match-head-commit EVEN when --expected-sha is passed (R2-F02, R3-F05)!
+            fake_bin = Path(td) / "fake_bin"
             fake_bin.mkdir()
             gh_mock = fake_bin / "gh"
-            gh_mock.write_text(f"#!/usr/bin/env bash\necho {topic_sha}\n", encoding="utf-8")
+            gh_mock.write_text(f"#!/usr/bin/env bash\necho {batch_sha}\n", encoding="utf-8")
             gh_mock.chmod(0o755)
             mock_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
 
             r_gh_unpinned = subprocess.run(
-                [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "codex"],
-                input=json.dumps({"command": "gh pr merge 42 -R o/r"}),
+                [
+                    sys.executable,
+                    str(QA_SCRIPTS / "qa_merge_gate.py"),
+                    "--hook-stdin",
+                    "--hook-format",
+                    "codex",
+                    "--expected-sha",
+                    batch_sha,
+                ],
+                input=json.dumps({"command": "gh pr merge 42 -R o/r", "cwd": str(repo)}),
                 env=mock_env,
                 text=True,
                 capture_output=True,
@@ -405,7 +632,7 @@ class QaRunnerAndGateTests(unittest.TestCase):
 
             r_gh_pinned = subprocess.run(
                 [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "codex"],
-                input=json.dumps({"command": f"gh pr merge 42 -R o/r --match-head-commit {topic_sha}", "cwd": str(repo)}),
+                input=json.dumps({"command": f"gh pr merge 42 -R o/r --match-head-commit {batch_sha}", "cwd": str(repo)}),
                 env=mock_env,
                 text=True,
                 capture_output=True,

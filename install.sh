@@ -75,7 +75,12 @@ target_base_for() {
 }
 
 resolve_realpath() {
-  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  local out
+  if ! out="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null)"; then
+    return 1
+  fi
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
 }
 
 # 1. Validate ALL skills and targets upfront BEFORE cloning or modifying anything.
@@ -154,16 +159,17 @@ is_owned_dest() {
   if [ -L "$dest" ]; then
     [ -n "$expected_src" ] && [ -e "$expected_src" ] || return 1
     [ -e "$dest" ] || return 1
-    [ "$(resolve_realpath "$dest")" = "$(resolve_realpath "$expected_src")" ]
+    local dst_real="" src_real=""
+    dst_real="$(resolve_realpath "$dest")" || return 1
+    src_real="$(resolve_realpath "$expected_src")" || return 1
+    [ -n "$dst_real" ] && [ -n "$src_real" ] && [ "$dst_real" = "$src_real" ]
     return $?
   fi
 
-  if [ -d "$dest" ] && [ -f "${dest}/${OWNER_MARKER}" ]; then
-    local expected_content
-    expected_content="$(printf 'owner=ai-automation-sdlc-skills\nskill=%s' "$skill_name")"
-    local actual_content
-    actual_content="$(cat "${dest}/${OWNER_MARKER}" 2>/dev/null || true)"
-    [ "$actual_content" = "$expected_content" ]
+  local marker="${dest}/${OWNER_MARKER}"
+  if [ -d "$dest" ] && [ -f "$marker" ] && [ ! -L "$marker" ]; then
+    # Exact byte-for-byte comparison (no shell command-substitution newline stripping!).
+    cmp -s "$marker" <(printf 'owner=ai-automation-sdlc-skills\nskill=%s\n' "$skill_name")
     return $?
   fi
 
@@ -178,9 +184,13 @@ for t in "${TARGET_LIST[@]}"; do
     SRC="${SKILLS_ROOT}/${s}"
 
     if [ -n "$SKILLS_ROOT" ] && [ -e "$DEST" ] && [ -e "$SRC" ]; then
-      if [ ! -L "$DEST" ] && [ "$(resolve_realpath "$DEST")" = "$(resolve_realpath "$SRC")" ]; then
-        echo "Error: refusing to modify ${DEST} because it resolves directly to source ${SRC}" >&2
-        exit 1
+      if [ ! -L "$DEST" ]; then
+        DEST_REAL="$(resolve_realpath "$DEST")" || { echo "Error: unable to canonicalize ${DEST}" >&2; exit 1; }
+        SRC_REAL="$(resolve_realpath "$SRC")" || { echo "Error: unable to canonicalize ${SRC}" >&2; exit 1; }
+        if [ "$DEST_REAL" = "$SRC_REAL" ]; then
+          echo "Error: refusing to modify ${DEST} because it resolves directly to source ${SRC}" >&2
+          exit 1
+        fi
       fi
     fi
 
@@ -204,7 +214,7 @@ run_cmd() {
   fi
 }
 
-# 5. Execute validated plan with recoverable swap for --copy.
+# 5. Execute validated plan with unique staging & recoverable backup swap for BOTH symlink and --copy.
 for t in "${TARGET_LIST[@]}"; do
   BASE="$(target_base_for "$t")"
   for s in "${SKILLS[@]}"; do
@@ -223,29 +233,53 @@ for t in "${TARGET_LIST[@]}"; do
 
     run_cmd mkdir -p "$BASE"
     if [ "$MODE" = "symlink" ]; then
-      if [ -L "$DEST" ] || [ -e "$DEST" ]; then
-        run_cmd rm -rf "$DEST"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] recoverable symlink ${DEST} -> ${SRC}"
+      else
+        BACKUP_DIR=""
+        if [ -L "$DEST" ] || [ -e "$DEST" ]; then
+          BACKUP_DIR="$(mktemp -d "${BASE}/.${s}.bak.XXXXXX")"
+          mv "$DEST" "${BACKUP_DIR}/${s}"
+        fi
+        if ln -s "$SRC" "$DEST"; then
+          [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
+        else
+          if [ -n "$BACKUP_DIR" ] && { [ -L "${BACKUP_DIR}/${s}" ] || [ -e "${BACKUP_DIR}/${s}" ]; }; then
+            mv "${BACKUP_DIR}/${s}" "$DEST" || true
+          fi
+          [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
+          echo "Error: failed to create symlink ${DEST} -> ${SRC}" >&2
+          exit 1
+        fi
       fi
-      run_cmd ln -s "$SRC" "$DEST"
       echo "Linked [${t}/${s}]: ${DEST} -> ${SRC}"
     else
-      STAGE="${BASE}/.${s}.stage.$$"
-      BACKUP="${BASE}/.${s}.bak.$$"
       if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[dry-run] stage copy ${SRC} -> ${STAGE}, verify SKILL.md, recoverable swap -> ${DEST}"
+        echo "[dry-run] stage copy ${SRC}, verify SKILL.md, recoverable swap -> ${DEST}"
       else
-        rm -rf "$STAGE" "$BACKUP"
+        STAGE_PARENT="$(mktemp -d "${BASE}/.${s}.stage.XXXXXX")"
+        STAGE="${STAGE_PARENT}/${s}"
+        BACKUP_DIR=""
         cp -R "$SRC" "$STAGE"
-        [ -f "${STAGE}/SKILL.md" ] || { rm -rf "$STAGE"; echo "Error: staged copy missing SKILL.md" >&2; exit 1; }
+        if [ ! -f "${STAGE}/SKILL.md" ]; then
+          rm -rf "$STAGE_PARENT"
+          echo "Error: staged copy missing SKILL.md" >&2
+          exit 1
+        fi
         printf 'owner=ai-automation-sdlc-skills\nskill=%s\n' "$s" > "${STAGE}/${OWNER_MARKER}"
         if [ -L "$DEST" ] || [ -e "$DEST" ]; then
-          mv "$DEST" "$BACKUP"
+          BACKUP_DIR="$(mktemp -d "${BASE}/.${s}.bak.XXXXXX")"
+          mv "$DEST" "${BACKUP_DIR}/${s}"
         fi
         if mv "$STAGE" "$DEST"; then
-          rm -rf "$BACKUP"
+          rm -rf "$STAGE_PARENT"
+          [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
         else
-          [ -e "$BACKUP" ] && mv "$BACKUP" "$DEST" || true
-          rm -rf "$STAGE"
+          if [ -n "$BACKUP_DIR" ] && { [ -L "${BACKUP_DIR}/${s}" ] || [ -e "${BACKUP_DIR}/${s}" ]; }; then
+            mv "${BACKUP_DIR}/${s}" "$DEST" || true
+          fi
+          [ -n "$BACKUP_DIR" ] && rm -rf "$BACKUP_DIR"
+          rm -rf "$STAGE_PARENT"
           echo "Error: failed to swap staged skill into ${DEST}" >&2
           exit 1
         fi

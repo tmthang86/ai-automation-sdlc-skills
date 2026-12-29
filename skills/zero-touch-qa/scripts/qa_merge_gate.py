@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
-"""Fail-Closed Run/Commit-Pinned Merge Gate & Multi-Harness Hook Adapter (v2.2).
+"""Fail-Closed Run/Commit-Pinned Merge Gate & Multi-Harness Hook Adapter (v2.3).
 
 Hardening guarantees (Python 3.9+ stdlib, zero external deps):
-  - Never trusts report self-exemptions (`allow_fast`, `require_clean_tree`):
-    enforces authoritative gate-side policy (merge/release profile, `fast=False`,
-    clean start & end tree) unless explicitly overridden via CLI flags.
-  - Reconciles required layers and non-optional L4 auditor groups directly from
-    the trusted `qa-engine.json` manifest when available, validates full
-    `bug-report.schema.json` (including `additionalProperties: false`, required
-    finding keys, and artifact membership in current run screenshots/sheets).
+  - Never trusts report self-exemptions (`allow_fast`, `require_clean_tree`,
+    `convergence.fail_on_severities`, or loose `fast` truthiness): derives
+    authoritative layers (with shared `LAYER_ALIASES`), auditor requirements,
+    and blocking severities directly from the validated `qa-engine.json` manifest
+    (requiring manifest presence unless explicit `--no-manifest`).
+  - Enforces exact run artifact provenance (`checked_artifacts` & `evidence_path`):
+    paths with directories must match normalized run artifacts exactly; bare
+    filenames are accepted ONLY when uniquely matching one artifact in THIS run.
   - Real multi-harness PreToolUse hook contract:
-      * Extracts Antigravity `toolCall.args.CommandLine` + `cwd`, Claude
-        `tool_input.command`, and Codex `arguments.CommandLine` / `command`.
-      * Fail-closed when non-empty stdin yields no extractable command or
-        unparseable shell syntax containing a merge-like token.
-      * Splits unquoted newlines, subshells `(...)`, wrappers (`env`, `command`,
-        `sudo`, `bash -c`), shell keywords (`if/then/fi`), and inspects EVERY
-        merge operation in the command.
-      * For `git merge <ref>`, resolves the INCOMING ref commit SHA (not
-        destination HEAD!), allows `--ff-only` takeover sync and `main` sync on
-        non-protected branches, and supports `--batch-manifest` for Wave Batch CI.
-      * For `gh pr merge`, parses `-R`/`--repo` & `--match-head-commit` before
-        OR after positional PR refs, resolves PR head SHA, and blocks
-        `gh api .../pulls/.../merge` & `gh api graphql` `mergePullRequest`.
+      * Requires valid JSON object on `--hook-stdin` (malformed/truncated JSON
+        fails closed; extracts Antigravity `toolCall.args.CommandLine` + `Cwd`,
+        Claude `tool_input.command`, Codex `arguments.CommandLine` / `command`).
+      * Resolves repo root via `git rev-parse --show-toplevel` from payload `cwd`
+        and resolves relative `--report`, `--manifest`, `--batch-manifest`, and
+        `--auditor-dir` against payload `cwd` / repo root.
+      * Quote-aware shell pre-scanner strips POSIX `\\<newline>` continuations,
+        preserves unquoted `#` comment boundaries up to `\\n` without mangling
+        mid-word `#` (e.g., `echo issue#12`), extracts executable `` `...` `` and
+        `$(...)` substitutions (even inside double quotes!), strips redirections
+        (`2>&1`, `2>/dev/null`), unwraps `env`/`command`/`sudo`/`timeout`/`nice`/
+        `xargs`/`eval`/`bash -c`, tracks cross-segment `cd`/`pushd`/`git checkout`/
+        `git switch` state, and inspects EVERY merge operation.
+      * Validates `--batch-manifest` strictly (missing/malformed fails closed;
+        only bypasses ancestry when `batch_sha == report_sha`, `target_sha` is in
+        `pr_heads`, and destination is on the verified `base_sha..batch_sha` chain).
+      * Always resolves actual merge target in hook mode (treats `--expected-sha`
+        as an additional equality assertion, never an override) and requires
+        `--match-head-commit <exact_sha>` on `gh pr merge`.
 """
 
 from __future__ import annotations
@@ -37,6 +44,12 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import qa_runner as qr  # noqa: E402
+
 VALID_STATUSES = frozenset({"PASS", "FAIL"})
 VALID_SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
 VALID_CATEGORIES = frozenset(
@@ -49,11 +62,14 @@ FINDING_REQUIRED_KEYS = frozenset(
 DEFAULT_FAIL_SEVERITIES: Tuple[str, ...] = ("P0", "P1", "P2")
 PROTECTED_BRANCHES = frozenset({"main", "master"})
 SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "for", "in", "!", "{", "}"})
-CMD_WRAPPERS = frozenset({"env", "command", "sudo", "nohup", "time", "exec"})
+CMD_WRAPPERS = frozenset({"env", "command", "sudo", "nohup", "time", "exec", "nice", "timeout", "xargs"})
 SUBSHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
-_GH_API_MERGE_RE = re.compile(r"(?:^|/)pulls/\d+/merge(?:$|\?)")
-_RAW_MERGE_HINT_RE = re.compile(r"\b(merge|mergePullRequest)\b")
+_GH_API_MERGE_RE = re.compile(r"(?:^|/)(?:pulls/[^/?]+/merge|merges)(?:$|\?)")
+_RAW_MERGE_HINT_RE = re.compile(r"\b(merge|mergePullRequest)\b|/merges\b|/merge\b")
+_GIT_MERGE_ARG_OPTS = frozenset({"-m", "-F", "-s", "-X", "--strategy", "--strategy-option", "--into-name", "--cleanup"})
+_GIT_CHECKOUT_ARG_OPTS = frozenset({"-b", "-B", "--orphan", "-U", "--unified", "--conflict", "--pathspec-from-file"})
+_GIT_SWITCH_ARG_OPTS = frozenset({"-c", "-C", "--orphan", "--conflict"})
 
 
 def _git_out(repo_root: Path, args: List[str]) -> str:
@@ -69,11 +85,18 @@ def _git_out(repo_root: Path, args: List[str]) -> str:
         return ""
 
 
+def resolve_git_toplevel(path: Path) -> Optional[Path]:
+    top = _git_out(path, ["rev-parse", "--show-toplevel"])
+    return Path(top).resolve() if top else None
+
+
 def resolve_git_sha(repo_root: Path, ref: str = "HEAD") -> str:
     return _git_out(repo_root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
 
 
 def git_is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    if not ancestor or not descendant:
+        return False
     try:
         res = subprocess.run(
             ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", ancestor, descendant],
@@ -104,19 +127,20 @@ def resolve_pr_head_sha(pr_ref: str, *, gh_repo: Optional[str] = None, cwd: Path
         return ""
 
 
-def extract_hook_payload(raw_stdin: str) -> Tuple[str, Optional[str], bool]:
-    """Return (command_str, cwd_opt, had_nonempty_input) for Antigravity, Claude Code, and Codex."""
+def extract_hook_payload(raw_stdin: str) -> Tuple[str, Optional[str], bool, Optional[str]]:
+    """Return (command_str, cwd_opt, had_nonempty_input, parse_error).
+
+    Fail-closed on malformed JSON (never falls back to treating truncated JSON as shell text).
+    """
     stripped = raw_stdin.strip()
     if not stripped:
-        return "", None, False
+        return "", None, False, None
     try:
         obj = json.loads(stripped)
-    except ValueError:
-        return stripped, None, True
-    if isinstance(obj, str):
-        return obj.strip(), None, True
+    except ValueError as exc:
+        return "", None, True, f"Malformed JSON hook payload (fail-closed): {exc}"
     if not isinstance(obj, dict):
-        return "", None, True
+        return "", None, True, "Hook payload must be a JSON object (fail-closed)"
 
     tool_call = obj.get("toolCall") if isinstance(obj.get("toolCall"), dict) else {}
     tc_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
@@ -150,13 +174,161 @@ def extract_hook_payload(raw_stdin: str) -> Tuple[str, Optional[str], bool]:
             cwd = cand_cwd.strip()
             break
 
-    return cmd, cwd, True
+    if not cmd:
+        return "", cwd, True, "Unable to extract command from non-empty hook payload (fail-closed)"
+    return cmd, cwd, True, None
 
 
-def _split_shell_segments(cmd: str) -> Tuple[List[List[str]], bool]:
-    """Tokenize shell command splitting on unquoted newlines, ;, &&, ||, |, &, (, )."""
+def _preprocess_shell_cmd(cmd: str) -> Tuple[str, List[str], bool]:
+    """Quote-aware POSIX preprocessor:
+    - Removes `\\<newline>` line continuations outside single quotes.
+    - Strips unquoted `#` comments at word start up to (preserving!) `\\n`.
+    - Extracts executable `$(...)` and `` `...` `` command substitutions (including inside double quotes!).
+    """
+    out: List[str] = []
+    embedded: List[str] = []
+    n = len(cmd)
+    i = 0
+    in_single = False
+    in_double = False
+    word_start = True
+
+    while i < n:
+        ch = cmd[i]
+
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+                word_start = False
+            i += 1
+            continue
+
+        # Backslash escapes & POSIX line continuations outside single quotes
+        if ch == "\\":
+            if i + 1 < n and cmd[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                out.append(ch)
+                out.append(cmd[i + 1])
+                word_start = False
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        # Executable $(...) command substitution (active unquoted AND inside double quotes!)
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            # Skip arithmetic $(( ... )) only if matching )) — still safe to inspect inner text!
+            depth = 1
+            j = i + 2
+            sub_s = False
+            sub_d = False
+            while j < n and depth > 0:
+                c2 = cmd[j]
+                if sub_s:
+                    if c2 == "'":
+                        sub_s = False
+                elif c2 == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                elif sub_d:
+                    if c2 == '"':
+                        sub_d = False
+                else:
+                    if c2 == "'":
+                        sub_s = True
+                    elif c2 == '"':
+                        sub_d = True
+                    elif c2 == "(":
+                        depth += 1
+                    elif c2 == ")":
+                        depth -= 1
+                j += 1
+            if depth != 0:
+                return "", embedded, False  # Unclosed $(...) -> fail closed!
+            inner = cmd[i + 2 : j - 1]
+            if inner.strip():
+                embedded.append(inner)
+            out.append("__CMD_SUB__")
+            word_start = False
+            i = j
+            continue
+
+        # Executable backtick `...` command substitution (active unquoted AND inside double quotes!)
+        if ch == "`":
+            j = i + 1
+            buf: List[str] = []
+            closed = False
+            while j < n:
+                c2 = cmd[j]
+                if c2 == "\\" and j + 1 < n:
+                    buf.append(cmd[j + 1])
+                    j += 2
+                    continue
+                if c2 == "`":
+                    closed = True
+                    j += 1
+                    break
+                buf.append(c2)
+                j += 1
+            if not closed:
+                return "", embedded, False  # Unclosed backtick -> fail closed!
+            inner = "".join(buf)
+            if inner.strip():
+                embedded.append(inner)
+            out.append("__CMD_SUB__")
+            word_start = False
+            i = j
+            continue
+
+        if in_double:
+            out.append(ch)
+            if ch == '"':
+                in_double = False
+                word_start = False
+            i += 1
+            continue
+
+        # Unquoted state
+        if ch == "'":
+            in_single = True
+            word_start = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            word_start = False
+            out.append(ch)
+            i += 1
+            continue
+
+        # Unquoted `#` at word start begins a shell comment through end of line (preserving `\n`!)
+        if ch == "#" and word_start:
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+
+        out.append(ch)
+        word_start = ch in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")")
+        i += 1
+
+    if in_single or in_double:
+        return "", embedded, False
+    return "".join(out), embedded, True
+
+
+def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool]:
+    """Tokenize preprocessed shell command, splitting on separators and stripping redirections."""
     try:
-        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
+        lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|()<>\n")
+        lexer.commenters = ""
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         tokens = list(lexer)
@@ -165,20 +337,36 @@ def _split_shell_segments(cmd: str) -> Tuple[List[List[str]], bool]:
 
     segments: List[List[str]] = []
     cur: List[str] = []
-    for tok in tokens:
-        if any(c in tok for c in (";", "&", "|", "(", ")", "\n")) and set(tok) <= set(";&|()\n"):
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        # Pure command separator (no `<` or `>`)
+        if tok and set(tok) <= set(";&|()\n"):
             if cur:
                 segments.append(cur)
                 cur = []
-        else:
-            cur.append(tok)
+            i += 1
+            continue
+        # Redirection operator (`>`, `>>`, `<`, `<<`, `<<<`, `>&`, `<&`, `&>`, `&>>`, `<>`)
+        if tok and set(tok) <= set("<>&") and ("<" in tok or ">" in tok):
+            if cur and cur[-1].isdigit():
+                cur.pop()
+            # Skip the redirect target token if present and not itself a separator
+            if i + 1 < n and not (set(tokens[i + 1]) <= set(";&|()\n")):
+                i += 2
+            else:
+                i += 1
+            continue
+        cur.append(tok)
+        i += 1
     if cur:
         segments.append(cur)
     return segments, True
 
 
 def _unwrap_segment(seg: List[str]) -> List[str]:
-    """Strip shell keywords, env vars, and command wrappers (`env`, `command`, `sudo`, etc.)."""
+    """Strip shell keywords, env vars, and command wrappers (`env`, `command`, `sudo`, `timeout`, `nice`, `xargs`, etc.)."""
     out = list(seg)
     changed = True
     while out and changed:
@@ -192,30 +380,89 @@ def _unwrap_segment(seg: List[str]) -> List[str]:
         if out and Path(out[0]).name in CMD_WRAPPERS:
             wrapper = Path(out.pop(0)).name
             changed = True
-            # Skip wrapper flags (e.g. `env -u FOO`, `sudo -E`)
-            while out and out[0].startswith("-"):
-                flag = out.pop(0)
-                if wrapper == "env" and flag in ("-u", "-C") and out:
+            if wrapper == "timeout":
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if flag in ("-k", "-s", "--kill-after", "--signal") and out:
+                        out.pop(0)
+                if out:
+                    out.pop(0)  # DURATION argument
+            elif wrapper == "nice":
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if flag in ("-n", "--adjustment") and out:
+                        out.pop(0)
+            elif wrapper == "xargs":
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if flag in ("-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-J", "-R") and out:
+                        out.pop(0)
+            else:
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if wrapper == "env" and flag in ("-u", "-C") and out:
+                        out.pop(0)
+                    elif wrapper == "sudo" and flag in ("-u", "-g", "-C") and out:
+                        out.pop(0)
+                while out and "=" in out[0] and not out[0].startswith("-"):
                     out.pop(0)
-                elif wrapper == "sudo" and flag in ("-u", "-g") and out:
-                    out.pop(0)
-            while out and "=" in out[0] and not out[0].startswith("-"):
-                out.pop(0)
     return out
 
 
+def _parse_git_prefix(rest: List[str]) -> Tuple[Optional[str], str, List[str], bool]:
+    """Parse `git [global opts] <subcmd> [args...]`; returns (target_dir, subcmd, sub_args, has_dynamic_ctx)."""
+    target_dir: Optional[str] = None
+    dynamic_ctx = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "-C" and i + 1 < len(rest):
+            target_dir = rest[i + 1]
+            i += 2
+        elif tok in ("--git-dir", "--work-tree", "--namespace") and i + 1 < len(rest):
+            dynamic_ctx = True
+            i += 2
+        elif tok.startswith(("--git-dir=", "--work-tree=")):
+            dynamic_ctx = True
+            i += 1
+        elif tok == "-c" and i + 1 < len(rest):
+            i += 2
+        elif tok.startswith("-"):
+            i += 1
+        else:
+            return target_dir, tok, rest[i + 1 :], dynamic_ctx
+    return target_dir, "", [], dynamic_ctx
+
+
 def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]:
-    """Return EVERY real merge operation found in `cmd` (or fail-closed marker on parse error)."""
+    """Return EVERY real merge operation found in `cmd` with cross-segment branch/dir context."""
     if _depth > 4:
         return [{"kind": "unparseable_merge", "reason": "Nested shell recursion depth exceeded"}]
 
-    segments, ok = _split_shell_segments(cmd)
-    if not ok:
+    cleaned, embedded_cmds, pre_ok = _preprocess_shell_cmd(cmd)
+    if not pre_ok:
         if _RAW_MERGE_HINT_RE.search(cmd):
-            return [{"kind": "unparseable_merge", "reason": "Shell parse error on command containing merge token"}]
+            return [{"kind": "unparseable_merge", "reason": "Unclosed quote or command substitution containing merge token"}]
         return []
 
     merges: List[Dict[str, Any]] = []
+    # First inspect every extracted `$(...)` and backtick substitution — never allow merge exemptions inside substitutions!
+    for sub in embedded_cmds:
+        for sub_m in inspect_merge_commands(sub, _depth=_depth + 1):
+            sub_m["context_tainted"] = True
+            merges.append(sub_m)
+
+    segments, ok = _split_shell_segments(cleaned)
+    if not ok:
+        if _RAW_MERGE_HINT_RE.search(cmd):
+            merges.append({"kind": "unparseable_merge", "reason": "Shell parse error on command containing merge token"})
+        return merges
+
+    eff_cwd: Optional[str] = None
+    eff_branch: Optional[str] = None
+    eff_branch_dir: Optional[str] = None
+    context_tainted = False
+
     for raw_seg in segments:
         seg = _unwrap_segment(raw_seg)
         if not seg:
@@ -223,9 +470,35 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
         exe = Path(seg[0]).name
         rest = seg[1:]
 
+        # Track directory switches across segments (`Opus P1-1`, `Astra R3-F03`)
+        if exe in ("cd", "pushd"):
+            args_cd = [a for a in rest if not a.startswith("-") or a == "-"]
+            if len(args_cd) != 1 or args_cd[0] == "-" or args_cd[0].startswith("~") or "$" in args_cd[0] or "__CMD_SUB__" in args_cd[0]:
+                context_tainted = True
+            else:
+                d = args_cd[0]
+                if eff_cwd and not os.path.isabs(d):
+                    eff_cwd = os.path.normpath(os.path.join(eff_cwd, d))
+                else:
+                    eff_cwd = d
+                eff_branch = None
+                eff_branch_dir = None
+            continue
+        if exe == "popd":
+            context_tainted = True
+            continue
+
         # Unwrap `eval '...'` recursively!
         if exe == "eval" and rest:
-            merges.extend(inspect_merge_commands(" ".join(rest), _depth=_depth + 1))
+            sub_m = inspect_merge_commands(" ".join(rest), _depth=_depth + 1)
+            for m in sub_m:
+                if eff_cwd and not m.get("repo_dir"):
+                    m["repo_dir"] = eff_cwd
+                if eff_branch and not m.get("effective_branch"):
+                    m["effective_branch"] = eff_branch
+                if context_tainted:
+                    m["context_tainted"] = True
+            merges.extend(sub_m)
             continue
 
         # Unwrap `bash -c '...'` / `sh -lc '...'` recursively!
@@ -235,34 +508,85 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                 tok = rest[i]
                 if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
                     if i + 1 < len(rest):
-                        merges.extend(inspect_merge_commands(rest[i + 1], _depth=_depth + 1))
+                        sub_m = inspect_merge_commands(rest[i + 1], _depth=_depth + 1)
+                        for m in sub_m:
+                            if eff_cwd and not m.get("repo_dir"):
+                                m["repo_dir"] = eff_cwd
+                            if eff_branch and not m.get("effective_branch"):
+                                m["effective_branch"] = eff_branch
+                            if context_tainted:
+                                m["context_tainted"] = True
+                        merges.extend(sub_m)
                     break
                 i += 1
             continue
 
         if exe == "git":
-            target_dir: Optional[str] = None
-            i = 0
-            subcmd = ""
-            sub_args: List[str] = []
-            while i < len(rest):
-                tok = rest[i]
-                if tok == "-C" and i + 1 < len(rest):
-                    target_dir = rest[i + 1]
-                    i += 2
-                elif tok in ("-c", "--git-dir", "--work-tree", "--namespace") and i + 1 < len(rest):
-                    i += 2
-                elif tok.startswith("-"):
-                    i += 1
+            target_dir, subcmd, sub_args, dyn_ctx = _parse_git_prefix(rest)
+            step_dir = target_dir or eff_cwd
+            if dyn_ctx:
+                context_tainted = True
+
+            # Track branch switches (`git checkout` / `git switch`) across segments!
+            if subcmd in ("checkout", "switch"):
+                arg_opts = _GIT_CHECKOUT_ARG_OPTS if subcmd == "checkout" else _GIT_SWITCH_ARG_OPTS
+                new_branch: Optional[str] = None
+                pos_args: List[str] = []
+                saw_dashdash = False
+                detached = False
+                j = 0
+                while j < len(sub_args):
+                    a = sub_args[j]
+                    if a == "--":
+                        saw_dashdash = True
+                        break
+                    if a in ("-d", "--detach"):
+                        detached = True
+                        j += 1
+                    elif a in ("-B", "-C") and j + 1 < len(sub_args):
+                        context_tainted = True
+                        j += 2
+                    elif a in ("-b", "-c", "--orphan") and j + 1 < len(sub_args):
+                        new_branch = sub_args[j + 1]
+                        j += 2
+                    elif a in arg_opts and j + 1 < len(sub_args):
+                        j += 2
+                    elif a.startswith("-"):
+                        j += 1
+                    else:
+                        pos_args.append(a)
+                        j += 1
+                # File-only checkout (`git checkout -- file.txt`) does not change branch
+                if saw_dashdash and not pos_args and not new_branch:
+                    continue
+                if detached:
+                    context_tainted = True
+                elif new_branch:
+                    if "$" in new_branch or "__CMD_SUB__" in new_branch or new_branch == "-":
+                        context_tainted = True
+                    else:
+                        eff_branch = new_branch
+                        eff_branch_dir = step_dir
+                elif pos_args:
+                    cand_b = pos_args[0]
+                    if cand_b == "-" or "$" in cand_b or "__CMD_SUB__" in cand_b:
+                        context_tainted = True
+                    else:
+                        eff_branch = cand_b
+                        eff_branch_dir = step_dir
                 else:
-                    subcmd = tok
-                    sub_args = rest[i + 1 :]
-                    break
+                    context_tainted = True
+                continue
+
+            if subcmd in ("reset", "symbolic-ref"):
+                context_tainted = True
+                continue
 
             if subcmd == "merge":
                 ff_mode = "default"  # track LAST ff flag (`--ff-only --no-ff` -> `no-ff`!)
                 refs: List[str] = []
                 after_dashdash = False
+                is_abort_or_quit = False
                 j = 0
                 while j < len(sub_args):
                     a = sub_args[j]
@@ -273,6 +597,9 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                     if a == "--":
                         after_dashdash = True
                         j += 1
+                    elif a in ("--abort", "--quit"):
+                        is_abort_or_quit = True
+                        j += 1
                     elif a == "--ff-only":
                         ff_mode = "ff-only"
                         j += 1
@@ -282,7 +609,7 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                     elif a == "--ff":
                         ff_mode = "ff"
                         j += 1
-                    elif a in ("-m", "-F", "-s", "-X", "--strategy", "--strategy-option", "--into-name", "--cleanup", "-S", "--gpg-sign") and j + 1 < len(sub_args):
+                    elif a in _GIT_MERGE_ARG_OPTS and j + 1 < len(sub_args):
                         j += 2
                     elif a.startswith("-"):
                         j += 1
@@ -290,13 +617,16 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                         refs.append(a)
                         j += 1
 
-                # `--abort` / `--continue` / `--quit` are not new branch merges.
-                if any(f in sub_args for f in ("--abort", "--quit")):
+                if is_abort_or_quit:
                     continue
+                # Only propagate eff_branch if it was set for the same repo dir
+                active_eff_branch = eff_branch if (eff_branch and eff_branch_dir == step_dir) else None
                 merges.append(
                     {
                         "kind": "git_merge",
-                        "repo_dir": target_dir,
+                        "repo_dir": step_dir,
+                        "effective_branch": active_eff_branch,
+                        "context_tainted": context_tainted or dyn_ctx,
                         "ff_mode": ff_mode,
                         "refs": refs,
                     }
@@ -365,6 +695,8 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                     merges.append(
                         {
                             "kind": "gh_pr_merge",
+                            "repo_dir": eff_cwd,
+                            "context_tainted": context_tainted,
                             "gh_repo": gh_repo,
                             "pr_ref": pr_ref,
                             "match_head_commit": match_head,
@@ -379,12 +711,21 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
     return merges
 
 
-def _collect_valid_run_artifacts(report: Dict[str, Any]) -> Set[str]:
-    valid: Set[str] = set()
+def _norm_artifact_path(p: str) -> str:
+    return os.path.normpath(p.replace("\\", "/"))
+
+
+def _collect_valid_run_artifacts(report: Dict[str, Any]) -> Tuple[Set[str], Dict[str, int]]:
+    """Build exact normalized artifact paths and per-run basename uniqueness counts."""
+    exact: Set[str] = set()
+    unique_items: List[str] = []
+
     for rel in report.get("screenshots_discovered") or []:
-        s = str(rel)
-        valid.add(s)
-        valid.add(Path(s).name)
+        if isinstance(rel, str) and rel.strip():
+            norm = _norm_artifact_path(rel.strip())
+            exact.add(norm)
+            unique_items.append(norm)
+
     sheets_map = report.get("contact_sheets") if isinstance(report.get("contact_sheets"), dict) else {}
     for slist in sheets_map.values():
         if not isinstance(slist, list):
@@ -392,12 +733,32 @@ def _collect_valid_run_artifacts(report: Dict[str, Any]) -> Set[str]:
         for item in slist:
             if not isinstance(item, dict):
                 continue
-            for key in ("out_path", "rel_path"):
+            canon_for_count: Optional[str] = None
+            for key in ("rel_path", "out_path"):
                 val = item.get(key)
-                if isinstance(val, str) and val:
-                    valid.add(val)
-                    valid.add(Path(val).name)
-    return valid
+                if isinstance(val, str) and val.strip():
+                    norm = _norm_artifact_path(val.strip())
+                    exact.add(norm)
+                    if canon_for_count is None:
+                        canon_for_count = norm
+            if canon_for_count is not None:
+                unique_items.append(canon_for_count)
+
+    basename_counts: Dict[str, int] = {}
+    for item in set(unique_items):
+        bn = Path(item).name
+        basename_counts[bn] = basename_counts.get(bn, 0) + 1
+    return exact, basename_counts
+
+
+def _is_valid_run_artifact(cited: str, exact_paths: Set[str], basename_counts: Dict[str, int]) -> bool:
+    """Require exact normalized path whenever directory components are given; bare basename ONLY if unique in run."""
+    raw = cited.strip()
+    if not raw or not exact_paths:
+        return False
+    if "/" in raw or "\\" in raw:
+        return _norm_artifact_path(raw) in exact_paths
+    return basename_counts.get(raw, 0) == 1
 
 
 def validate_auditor_report(
@@ -406,10 +767,11 @@ def validate_auditor_report(
     filename: str,
     expected_run_id: str,
     expected_sha: str,
-    valid_artifacts: Set[str],
+    valid_exact_paths: Set[str],
+    valid_basename_counts: Dict[str, int],
     blocking_severities: Set[str],
 ) -> Tuple[List[str], List[Dict[str, Any]], Optional[str]]:
-    """Strict full bug-report.schema.json + provenance + artifact membership validator."""
+    """Strict full bug-report.schema.json + provenance + exact artifact membership validator."""
     errs: List[str] = []
     blocking: List[Dict[str, Any]] = []
     if not isinstance(aud, dict):
@@ -435,7 +797,7 @@ def validate_auditor_report(
         errs.append(f"Auditor '{aud_id}' stale commit_sha={aud['commit_sha']!r} != {expected_sha!r}")
 
     status = aud["status"]
-    if status not in VALID_STATUSES:
+    if not isinstance(status, str) or status not in VALID_STATUSES:
         errs.append(f"Auditor '{aud_id}' invalid status={status!r}")
     elif status == "FAIL":
         errs.append(f"Auditor '{aud_id}' reported status=FAIL")
@@ -443,10 +805,12 @@ def validate_auditor_report(
     checked = aud["checked_artifacts"]
     if not isinstance(checked, list) or not checked or not all(isinstance(x, str) and x.strip() for x in checked):
         errs.append(f"Auditor '{aud_id}' must list at least one non-empty checked_artifacts entry")
-    elif not valid_artifacts:
+    elif not valid_exact_paths:
         errs.append(f"Run {expected_run_id} recorded no verifiable visual artifacts for auditor '{aud_id}'")
     else:
-        unknown_arts = [a for a in checked if a not in valid_artifacts and Path(a).name not in valid_artifacts]
+        unknown_arts = [
+            a for a in checked if not _is_valid_run_artifact(a, valid_exact_paths, valid_basename_counts)
+        ]
         if unknown_arts:
             errs.append(f"Auditor '{aud_id}' cites artifact(s) not belonging to run {expected_run_id}: {unknown_arts}")
 
@@ -467,10 +831,10 @@ def validate_auditor_report(
                 errs.append(f"Auditor '{aud_id}' finding[{idx}] has unknown extra field(s): {f_extra}")
             sev = f["severity"]
             cat = f["category"]
-            if sev not in VALID_SEVERITIES:
+            if not isinstance(sev, str) or sev not in VALID_SEVERITIES:
                 errs.append(f"Auditor '{aud_id}' finding[{idx}] invalid severity={sev!r}")
                 continue
-            if cat not in VALID_CATEGORIES:
+            if not isinstance(cat, str) or cat not in VALID_CATEGORIES:
                 errs.append(f"Auditor '{aud_id}' finding[{idx}] invalid category={cat!r}")
                 continue
             if not isinstance(f["id"], str) or not f["id"].strip():
@@ -485,7 +849,7 @@ def validate_auditor_report(
                 errs.append(f"Auditor '{aud_id}' finding[{idx}] evidence_path must be string or null")
             elif isinstance(f["evidence_path"], str) and f["evidence_path"].strip():
                 ev_p = f["evidence_path"].strip()
-                if valid_artifacts and ev_p not in valid_artifacts and Path(ev_p).name not in valid_artifacts:
+                if not _is_valid_run_artifact(ev_p, valid_exact_paths, valid_basename_counts):
                     errs.append(
                         f"Auditor '{aud_id}' finding[{idx}] evidence_path {ev_p!r} does not belong to run {expected_run_id}"
                     )
@@ -505,28 +869,70 @@ def validate_auditor_report(
     return errs, blocking, aud_id
 
 
-def _load_trusted_manifest_expectations(
-    manifest_path: Optional[Path],
+def load_batch_manifest(batch_manifest_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Strictly load and validate a Wave Batch manifest JSON."""
+    if not batch_manifest_path.is_file():
+        return None, f"Batch manifest missing: {batch_manifest_path}"
+    try:
+        bm = json.loads(batch_manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return None, f"Batch manifest unreadable JSON ({batch_manifest_path}): {exc}"
+    if not isinstance(bm, dict):
+        return None, f"Batch manifest root must be a JSON object ({batch_manifest_path})"
+
+    base_sha = bm.get("base_sha")
+    batch_sha = bm.get("batch_sha")
+    pr_heads = bm.get("pr_heads")
+    if not isinstance(base_sha, str) or len(base_sha.strip()) < 7:
+        return None, "Batch manifest missing valid 'base_sha'"
+    if not isinstance(batch_sha, str) or len(batch_sha.strip()) < 7:
+        return None, "Batch manifest missing valid 'batch_sha'"
+    if not isinstance(pr_heads, list) or not pr_heads:
+        return None, "Batch manifest missing non-empty 'pr_heads' array"
+    shas: Set[str] = set()
+    for idx, item in enumerate(pr_heads):
+        if not isinstance(item, dict) or not isinstance(item.get("sha"), str) or len(item["sha"].strip()) < 7:
+            return None, f"Batch manifest pr_heads[{idx}] missing valid 'sha'"
+        shas.add(item["sha"].strip())
+    return {"base_sha": base_sha.strip(), "batch_sha": batch_sha.strip(), "pr_shas": shas, "raw": bm}, None
+
+
+def _load_trusted_manifest_policy(
+    manifest_path: Path,
+    repo_root: Path,
     profile: str,
-) -> Tuple[List[str], List[str], List[str], Optional[bool], Optional[str]]:
-    """Derive required_layers, non-optional groups, all declared groups, and require_auditors from manifest."""
-    if manifest_path is None or not manifest_path.is_file():
-        return [], [], [], None, None
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate manifest via shared `qa_runner` resolver so gate and runner ALWAYS agree."""
+    if not manifest_path.is_file():
+        return None, [f"Trusted manifest missing: {manifest_path} (pass --no-manifest only for explicit opt-out)"]
     try:
         m = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return [], [], [], None, f"Trusted manifest unreadable JSON ({manifest_path}): {exc}"
-    if not isinstance(m, dict):
-        return [], [], [], None, f"Trusted manifest root must be a JSON object ({manifest_path})"
+        return None, [f"Trusted manifest unreadable JSON ({manifest_path}): {exc}"]
 
-    profiles = m.get("profiles") if isinstance(m.get("profiles"), dict) else {}
-    p_cfg = profiles.get(profile) if isinstance(profiles.get(profile), dict) else {}
-    req_layers = [str(x) for x in (p_cfg.get("layers") or [])]
-    req_aud_flag = p_cfg.get("require_auditors") if isinstance(p_cfg.get("require_auditors"), bool) else None
+    val_errs = qr.validate_manifest(m, repo_root)
+    if val_errs:
+        return None, [f"Trusted manifest invalid ({manifest_path}): {val_errs[0]}"]
+
+    try:
+        _, req_layers, p_cfg = qr.resolve_profile_and_layers(m, profile=profile or "merge", raw_layers=None)
+    except ValueError as exc:
+        return None, [f"Profile '{profile}' not valid in trusted manifest: {exc}"]
+
     groups = m.get("auditor_groups") if isinstance(m.get("auditor_groups"), list) else []
     all_groups = [str(g["id"]) for g in groups if isinstance(g, dict) and g.get("id")]
     non_opt_groups = [str(g["id"]) for g in groups if isinstance(g, dict) and g.get("id") and not g.get("optional", False)]
-    return req_layers, non_opt_groups, all_groups, req_aud_flag, None
+    conv = m.get("convergence") if isinstance(m.get("convergence"), dict) else {}
+    raw_sevs = conv.get("fail_on_severities") or DEFAULT_FAIL_SEVERITIES
+    blocking_sevs = {str(s).upper() for s in raw_sevs}
+
+    return {
+        "required_layers": req_layers,
+        "require_auditors": bool(p_cfg.get("require_auditors", False)),
+        "required_groups": non_opt_groups,
+        "allowed_groups": all_groups,
+        "blocking_severities": blocking_sevs,
+    }, []
 
 
 def evaluate_merge_gate(
@@ -534,6 +940,7 @@ def evaluate_merge_gate(
     *,
     repo_root: Path = Path("."),
     manifest_path: Optional[Path] = None,
+    no_manifest: bool = False,
     expected_sha: Optional[str] = None,
     batch_manifest_path: Optional[Path] = None,
     auditor_dir: Optional[Path] = None,
@@ -562,21 +969,28 @@ def evaluate_merge_gate(
     run_id = str(report.get("run_id") or "")
     profile = str(report.get("profile") or "")
 
-    # Check optional verified batch manifest (allows landing constituent PRs tested together at batch_sha).
+    # Strictly validate --batch-manifest whenever supplied!
     batch_ok_sha = False
-    if batch_manifest_path is not None and batch_manifest_path.is_file() and target_sha:
-        try:
-            bm = json.loads(batch_manifest_path.read_text(encoding="utf-8"))
-            pr_shas = {str(x.get("sha") or "") for x in (bm.get("pr_heads") or []) if isinstance(x, dict)}
-            if bm.get("batch_sha") == report_sha and target_sha in pr_shas:
+    if batch_manifest_path is not None:
+        bm, bm_err = load_batch_manifest(batch_manifest_path)
+        if bm_err:
+            reasons.append(bm_err)
+        elif bm is not None and target_sha:
+            if bm["batch_sha"] == report_sha and target_sha in bm["pr_shas"]:
                 batch_ok_sha = True
-        except Exception as exc:
-            reasons.append(f"Batch manifest unreadable: {exc}")
+            else:
+                reasons.append(
+                    f"Batch manifest mismatch: report_sha={report_sha!r} vs batch_sha={bm['batch_sha']!r}, "
+                    f"target_sha={target_sha!r} in pr_heads={target_sha in bm['pr_shas']}"
+                )
 
     if not target_sha:
         reasons.append("Unable to resolve target commit SHA (fail-closed)")
-    elif report_sha != target_sha and not batch_ok_sha:
+    elif batch_manifest_path is None and report_sha != target_sha:
         reasons.append(f"Stale QA report: report commit_sha={report_sha!r} != expected={target_sha!r}")
+    elif batch_manifest_path is not None and not batch_ok_sha and report_sha != target_sha:
+        reasons.append(f"Stale QA report: report commit_sha={report_sha!r} != expected={target_sha!r}")
+
     if report_sha and report_sha_end != report_sha:
         reasons.append(f"HEAD changed mid-QA-run: start={report_sha!r} != end={report_sha_end!r}")
     if not run_id:
@@ -585,13 +999,18 @@ def evaluate_merge_gate(
     if report.get("status") != "PASS" or report.get("passed") is not True:
         reasons.append(f"QA summary did not pass (status={report.get('status')!r}, passed={report.get('passed')!r})")
 
-    # Gate-side policy enforcement (NEVER trust report's own `allow_fast` or `require_clean_tree`!).
+    # Gate-side policy enforcement (NEVER trust report's self-exemptions or non-boolean `fast`!).
     valid_profiles = allowed_profiles if allowed_profiles is not None else {"merge", "release"}
     if profile not in valid_profiles:
         reasons.append(f"Report profile {profile!r} is not authorized for merge gate (allowed: {sorted(valid_profiles)})")
 
-    if not allow_fast and report.get("fast") is True:
+    if not isinstance(report.get("fast"), bool):
+        reasons.append(f"Report 'fast' must be a boolean, got {report.get('fast')!r}")
+    elif not allow_fast and report.get("fast") is not False:
         reasons.append("Fast-mode QA report cannot authorize merge gate (re-run without --fast)")
+
+    if report.get("allow_stale_screenshots") is True:
+        reasons.append("Report used --allow-stale-screenshots and cannot authorize merge gate")
 
     if not allow_dirty:
         if report.get("tree_clean_start") is not True or report.get("tree_clean_end") is not True:
@@ -599,15 +1018,20 @@ def evaluate_merge_gate(
                 f"QA ran on a dirty working tree (start={report.get('tree_clean_start')!r}, end={report.get('tree_clean_end')!r})"
             )
 
-    # Reconcile trusted manifest expectations if manifest exists.
-    resolved_manifest = manifest_path if manifest_path is not None else (repo_root / "qa-engine.json")
-    if manifest_path is not None and not manifest_path.is_file():
-        reasons.append(f"Specified manifest missing: {manifest_path}")
-    m_layers, m_req_groups, m_all_groups, m_req_aud, m_err = _load_trusted_manifest_expectations(resolved_manifest, profile)
-    if m_err:
-        reasons.append(m_err)
+    # Reconcile trusted manifest policy via shared qa_runner resolver!
+    trusted_policy: Optional[Dict[str, Any]] = None
+    if not no_manifest:
+        resolved_manifest = manifest_path if manifest_path is not None else (repo_root / "qa-engine.json")
+        trusted_policy, m_errs = _load_trusted_manifest_policy(resolved_manifest, repo_root, profile)
+        reasons.extend(m_errs)
 
-    expected_layers = list(require_layers) if require_layers else (m_layers or list(report.get("required_layers") or []))
+    if require_layers:
+        expected_layers = [qr.LAYER_ALIASES.get(x.lower(), x) for x in require_layers]
+    elif trusted_policy is not None:
+        expected_layers = list(trusted_policy["required_layers"])
+    else:
+        expected_layers = [qr.LAYER_ALIASES.get(str(x).lower(), str(x)) for x in (report.get("required_layers") or [])]
+
     layers = report.get("layers_executed")
     if not isinstance(layers, list) or not layers:
         reasons.append("No QA layers executed in report")
@@ -633,21 +1057,26 @@ def evaluate_merge_gate(
             if req not in seen_layers:
                 reasons.append(f"Required layer not executed: '{req}'")
 
+    # Authoritative blocking severities come ONLY from CLI --fail-on or trusted manifest (NEVER from report!).
     if fail_severities is not None:
         blocking_sevs = {s.upper() for s in fail_severities}
+    elif trusted_policy is not None:
+        blocking_sevs = set(trusted_policy["blocking_severities"])
     else:
-        conv = report.get("convergence") if isinstance(report.get("convergence"), dict) else {}
-        raw_sevs = conv.get("fail_on_severities") or DEFAULT_FAIL_SEVERITIES
-        blocking_sevs = {str(s).upper() for s in raw_sevs}
+        blocking_sevs = set(DEFAULT_FAIL_SEVERITIES)
 
-    require_auditors = m_req_aud if m_req_aud is not None else bool(report.get("require_auditors"))
-    report_all_groups = [
-        str(g["id"]) for g in (report.get("auditor_groups") or []) if isinstance(g, dict) and g.get("id")
-    ]
-    required_groups = (
-        m_req_groups if (require_auditors and m_req_groups) else [str(g) for g in (report.get("required_auditor_groups") or [])]
-    )
-    allowed_groups = m_all_groups or report_all_groups or required_groups
+    if trusted_policy is not None:
+        require_auditors = bool(trusted_policy["require_auditors"])
+        required_groups = list(trusted_policy["required_groups"]) if require_auditors else []
+        allowed_groups = list(trusted_policy["allowed_groups"])
+    else:
+        require_auditors = bool(report.get("require_auditors"))
+        report_all_groups = [
+            str(g["id"]) for g in (report.get("auditor_groups") or []) if isinstance(g, dict) and g.get("id")
+        ]
+        required_groups = [str(g) for g in (report.get("required_auditor_groups") or [])] if require_auditors else []
+        allowed_groups = report_all_groups or required_groups
+
     must_check_auditors = require_auditors or bool(required_groups) or explicit_auditor_dir
 
     resolved_aud_dir = auditor_dir
@@ -656,7 +1085,7 @@ def evaluate_merge_gate(
     if resolved_aud_dir is None:
         resolved_aud_dir = report_path.parent / "auditors"
 
-    valid_artifacts = _collect_valid_run_artifacts(report)
+    valid_exact_paths, valid_basename_counts = _collect_valid_run_artifacts(report)
     blocking_findings: List[Dict[str, Any]] = []
     auditors_seen: Set[str] = set()
     auditor_files_checked = 0
@@ -682,7 +1111,8 @@ def evaluate_merge_gate(
                     filename=af.name,
                     expected_run_id=run_id,
                     expected_sha=report_sha,
-                    valid_artifacts=valid_artifacts,
+                    valid_exact_paths=valid_exact_paths,
+                    valid_basename_counts=valid_basename_counts,
                     blocking_severities=blocking_sevs,
                 )
                 reasons.extend(a_errs)
@@ -733,17 +1163,24 @@ def _emit_hook_deny(hook_format: str, reason: str) -> int:
     return 2
 
 
+def _resolve_rel(path: Optional[Path], base: Path) -> Optional[Path]:
+    if path is None:
+        return None
+    return path if path.is_absolute() else (base / path).resolve()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Fail-closed run/commit-pinned merge gate for Zero-Touch QA (v2.2)")
+    parser = argparse.ArgumentParser(description="Fail-closed run/commit-pinned merge gate for Zero-Touch QA (v2.3)")
     parser.add_argument("--report", type=Path, default=Path("dist/qa-reports/latest-merge-summary.json"))
     parser.add_argument("--repo", type=Path, default=Path("."))
     parser.add_argument("--manifest", type=Path, default=None, help="Optional trusted qa-engine.json manifest")
-    parser.add_argument("--batch-manifest", type=Path, default=None, help="Optional verified Wave Batch manifest JSON")
-    parser.add_argument("--expected-sha", default=None, help="Explicit commit SHA to verify against")
+    parser.add_argument("--no-manifest", action="store_true", help="Explicit opt-out when validating standalone reports without qa-engine.json")
+    parser.add_argument("--batch-manifest", type=Path, default=None, help="Verified Wave Batch manifest JSON")
+    parser.add_argument("--expected-sha", default=None, help="Commit SHA assertion to verify against")
     parser.add_argument("--auditor-dir", type=Path, default=None)
     parser.add_argument("--require-layers", default="", help="Comma-separated required layer names")
     parser.add_argument("--allow-profile", default="", help="Comma-separated allowed profiles (default: merge,release)")
-    parser.add_argument("--fail-on", default="", help="Comma-separated blocking severities (default: P0,P1,P2)")
+    parser.add_argument("--fail-on", default="", help="Comma-separated blocking severities (default from manifest or P0,P1,P2)")
     parser.add_argument("--allow-fast", action="store_true")
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--hook-stdin", action="store_true", help="PreToolUse hook mode: gate real merge commands")
@@ -754,33 +1191,51 @@ def main(argv: Optional[List[str]] = None) -> int:
         repo_root = args.repo
         report_path = args.report
         manifest_path = args.manifest
+        batch_manifest_path = args.batch_manifest
+        auditor_dir = args.auditor_dir
         req_layers = [s.strip() for s in args.require_layers.split(",") if s.strip()]
         fail_sevs = {s.strip().upper() for s in args.fail_on.split(",") if s.strip()} or None
         allowed_profiles = {s.strip() for s in args.allow_profile.split(",") if s.strip()} or None
 
         if args.hook_stdin:
-            cmd_str, payload_cwd, had_input = extract_hook_payload(sys.stdin.read())
-            if had_input and not cmd_str:
-                return _emit_hook_deny(
-                    args.hook_format,
-                    "QA merge gate fail-closed: unable to extract command from non-empty hook payload.",
-                )
-            if not cmd_str:
+            cmd_str, payload_cwd, had_input, parse_err = extract_hook_payload(sys.stdin.read())
+            if parse_err:
+                return _emit_hook_deny(args.hook_format, f"QA merge gate fail-closed: {parse_err}")
+            if not had_input or not cmd_str:
                 return 0
 
-            # Resolve relative --repo / --report against payload cwd when provided (Antigravity resolves from .agents/).
-            if payload_cwd:
-                base_cwd = Path(payload_cwd)
-                if not repo_root.is_absolute():
+            base_cwd = Path(payload_cwd).resolve() if payload_cwd else Path.cwd().resolve()
+            # Resolve relative --repo / --batch-manifest / --auditor-dir / --manifest against payload cwd!
+            if not repo_root.is_absolute():
+                if str(repo_root) == ".":
+                    top = resolve_git_toplevel(base_cwd)
+                    repo_root = top if top is not None else base_cwd
+                else:
                     repo_root = (base_cwd / repo_root).resolve()
-                if not report_path.is_absolute():
-                    report_path = (base_cwd / report_path).resolve()
-                if manifest_path is not None and not manifest_path.is_absolute():
-                    manifest_path = (base_cwd / manifest_path).resolve()
+            else:
+                repo_root = repo_root.resolve()
+
+            # Resolve relative --report / --manifest / --batch-manifest / --auditor-dir:
+            # Prefer repo_root for default report path, base_cwd for explicit relative paths when present there.
+            if not report_path.is_absolute():
+                cand_cwd = (base_cwd / report_path).resolve()
+                report_path = cand_cwd if cand_cwd.is_file() else (repo_root / report_path).resolve()
+            manifest_path = _resolve_rel(manifest_path, base_cwd)
+            if batch_manifest_path is not None and not batch_manifest_path.is_absolute():
+                cand_bm = (base_cwd / batch_manifest_path).resolve()
+                batch_manifest_path = cand_bm if cand_bm.is_file() else (repo_root / batch_manifest_path).resolve()
+            auditor_dir = _resolve_rel(auditor_dir, base_cwd)
 
             merges = inspect_merge_commands(cmd_str)
             if not merges:
                 return 0
+
+            # Pre-validate explicit batch manifest once before granting ANY batch exception!
+            validated_bm: Optional[Dict[str, Any]] = None
+            if batch_manifest_path is not None:
+                validated_bm, bm_err = load_batch_manifest(batch_manifest_path)
+                if bm_err:
+                    return _emit_hook_deny(args.hook_format, f"QA merge gate fail-closed: {bm_err}")
 
             # Verify EVERY merge operation found in the command!
             for m in merges:
@@ -792,17 +1247,35 @@ def main(argv: Optional[List[str]] = None) -> int:
                         args.hook_format,
                         "QA merge gate blocked: raw `gh api` merge/mergePullRequest bypasses PR SHA verification.",
                     )
+                if m.get("context_tainted"):
+                    return _emit_hook_deny(
+                        args.hook_format,
+                        "QA merge gate fail-closed: dynamic directory/branch switch precedes merge; run merge as a standalone command.",
+                    )
 
-                m_repo = Path(m["repo_dir"]) if m.get("repo_dir") else repo_root
-                if not m_repo.is_absolute() and payload_cwd:
-                    m_repo = (Path(payload_cwd) / m_repo).resolve()
-                m_report = report_path if report_path.is_absolute() else (m_repo / report_path)
+                # Resolve per-merge repo dir (honouring `cd <dir>` and `git -C <dir>`)
+                if m.get("repo_dir"):
+                    raw_dir = Path(m["repo_dir"])
+                    cand_dir = raw_dir if raw_dir.is_absolute() else (base_cwd / raw_dir).resolve()
+                    top_m = resolve_git_toplevel(cand_dir)
+                    m_repo = top_m if top_m is not None else cand_dir
+                else:
+                    m_repo = repo_root
 
-                target_sha: Optional[str] = args.expected_sha
+                # Re-anchor default relative report/manifest to m_repo if `cd`/`git -C` switched repos!
+                m_report = args.report if args.report.is_absolute() else (m_repo / args.report).resolve()
+                if m_repo == repo_root:
+                    m_report = report_path
+                m_manifest = manifest_path if manifest_path is not None else None
+
+                resolved_target_sha = ""
                 if kind == "git_merge":
-                    cur_branch = resolve_current_branch(m_repo)
+                    eff_branch = m.get("effective_branch")
+                    cur_branch = eff_branch if eff_branch else resolve_current_branch(m_repo)
+                    dest_ref = eff_branch if eff_branch else "HEAD"
                     refs = m.get("refs") or []
                     ff_mode = m.get("ff_mode", "default")
+
                     # Allow Lean SDLC Round 2+ Takeover `--ff-only` ONLY on non-protected branches!
                     if ff_mode == "ff-only" and cur_branch and cur_branch not in PROTECTED_BRANCHES:
                         continue
@@ -814,58 +1287,81 @@ def main(argv: Optional[List[str]] = None) -> int:
                         and refs[0] in ("main", "master", "origin/main", "origin/master")
                     ):
                         continue
+
                     if len(refs) != 1:
                         return _emit_hook_deny(
                             args.hook_format,
                             f"QA merge gate fail-closed: git merge must specify exactly 1 incoming ref (got {refs!r}).",
                         )
-                    if target_sha is None:
-                        target_sha = resolve_git_sha(m_repo, refs[0])
-                        if not target_sha:
-                            return _emit_hook_deny(
-                                args.hook_format,
-                                f"QA merge gate fail-closed: unable to resolve incoming merge ref {refs[0]!r}.",
-                            )
-                        # Without a verified batch manifest, ensure HEAD is an ancestor of incoming ref
-                        # so merging does not synthesize an untested 3-way merge tree!
-                        if args.batch_manifest is None and not git_is_ancestor(m_repo, "HEAD", target_sha):
-                            cur_head = resolve_git_sha(m_repo, "HEAD")
-                            return _emit_hook_deny(
-                                args.hook_format,
-                                f"QA merge gate blocked: current HEAD ({cur_head[:12]}) is not an ancestor of incoming ref {refs[0]!r} ({target_sha[:12]}); sync/rebase and re-run QA on the combined tree (or pass --batch-manifest).",
-                            )
+                    resolved_target_sha = resolve_git_sha(m_repo, refs[0])
+                    if not resolved_target_sha:
+                        return _emit_hook_deny(
+                            args.hook_format,
+                            f"QA merge gate fail-closed: unable to resolve incoming merge ref {refs[0]!r}.",
+                        )
+
+                    dest_sha = resolve_git_sha(m_repo, dest_ref)
+                    if not dest_sha:
+                        return _emit_hook_deny(
+                            args.hook_format,
+                            f"QA merge gate fail-closed: unable to resolve destination ref {dest_ref!r}.",
+                        )
+
+                    # Check ancestry unless a VALIDATED batch manifest proves dest_sha is on base_sha..batch_sha
+                    # AND resolved_target_sha is a recorded constituent PR!
+                    batch_covers_ancestry = False
+                    if validated_bm is not None and resolved_target_sha in validated_bm["pr_shas"]:
+                        bm_base = validated_bm["base_sha"]
+                        bm_batch = validated_bm["batch_sha"]
+                        if dest_sha == bm_base or (
+                            git_is_ancestor(m_repo, bm_base, dest_sha) and git_is_ancestor(m_repo, dest_sha, bm_batch)
+                        ):
+                            batch_covers_ancestry = True
+
+                    if not batch_covers_ancestry and not git_is_ancestor(m_repo, dest_sha, resolved_target_sha):
+                        return _emit_hook_deny(
+                            args.hook_format,
+                            f"QA merge gate blocked: destination {dest_ref} ({dest_sha[:12]}) is not an ancestor of incoming ref {refs[0]!r} ({resolved_target_sha[:12]}); sync/rebase and re-run QA on the combined tree (or pass a valid --batch-manifest).",
+                        )
 
                 elif kind == "gh_pr_merge":
-                    if target_sha is None:
-                        resolved_pr_sha = resolve_pr_head_sha(
-                            m.get("pr_ref", ""), gh_repo=m.get("gh_repo"), cwd=m_repo
+                    resolved_pr_sha = resolve_pr_head_sha(
+                        m.get("pr_ref", ""), gh_repo=m.get("gh_repo"), cwd=m_repo
+                    )
+                    if not resolved_pr_sha:
+                        return _emit_hook_deny(
+                            args.hook_format,
+                            "QA merge gate fail-closed: unable to resolve PR head SHA for gh pr merge.",
                         )
-                        if not resolved_pr_sha:
-                            return _emit_hook_deny(
-                                args.hook_format,
-                                "QA merge gate fail-closed: unable to resolve PR head SHA for gh pr merge.",
-                            )
-                        pinned = m.get("match_head_commit") or ""
-                        if not pinned:
-                            return _emit_hook_deny(
-                                args.hook_format,
-                                f"QA merge gate fail-closed: gh pr merge must include --match-head-commit {resolved_pr_sha} to prevent TOCTOU pushes.",
-                            )
-                        if pinned != resolved_pr_sha:
-                            return _emit_hook_deny(
-                                args.hook_format,
-                                f"QA merge gate blocked: --match-head-commit {pinned!r} != PR head {resolved_pr_sha!r}.",
-                            )
-                        target_sha = resolved_pr_sha
+                    pinned = m.get("match_head_commit") or ""
+                    if not pinned:
+                        return _emit_hook_deny(
+                            args.hook_format,
+                            f"QA merge gate fail-closed: gh pr merge must include --match-head-commit {resolved_pr_sha} to prevent TOCTOU pushes.",
+                        )
+                    if pinned != resolved_pr_sha:
+                        return _emit_hook_deny(
+                            args.hook_format,
+                            f"QA merge gate blocked: --match-head-commit {pinned!r} != PR head {resolved_pr_sha!r}.",
+                        )
+                    resolved_target_sha = resolved_pr_sha
+
+                # In hook mode, --expected-sha is an ADDITIONAL equality assertion (never bypasses target resolution!).
+                if args.expected_sha and resolved_target_sha != args.expected_sha:
+                    return _emit_hook_deny(
+                        args.hook_format,
+                        f"QA merge gate blocked: resolved merge target {resolved_target_sha!r} != --expected-sha {args.expected_sha!r}.",
+                    )
 
                 ok, detail = evaluate_merge_gate(
                     m_report,
                     repo_root=m_repo,
-                    manifest_path=manifest_path,
-                    expected_sha=target_sha,
-                    batch_manifest_path=args.batch_manifest,
-                    auditor_dir=args.auditor_dir,
-                    explicit_auditor_dir=args.auditor_dir is not None,
+                    manifest_path=m_manifest,
+                    no_manifest=args.no_manifest,
+                    expected_sha=resolved_target_sha,
+                    batch_manifest_path=batch_manifest_path,
+                    auditor_dir=auditor_dir,
+                    explicit_auditor_dir=auditor_dir is not None,
                     require_layers=req_layers or None,
                     fail_severities=fail_sevs,
                     allowed_profiles=allowed_profiles,
@@ -881,10 +1377,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             report_path,
             repo_root=repo_root,
             manifest_path=manifest_path,
+            no_manifest=args.no_manifest,
             expected_sha=args.expected_sha,
-            batch_manifest_path=args.batch_manifest,
-            auditor_dir=args.auditor_dir,
-            explicit_auditor_dir=args.auditor_dir is not None,
+            batch_manifest_path=batch_manifest_path,
+            auditor_dir=auditor_dir,
+            explicit_auditor_dir=auditor_dir is not None,
             require_layers=req_layers or None,
             fail_severities=fail_sevs,
             allowed_profiles=allowed_profiles,

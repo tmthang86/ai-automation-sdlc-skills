@@ -9,8 +9,8 @@
    - Freeze `main` while the batch runs.
    - Run full CI **and** (when `qa-engine.json` is installed) the **`zero-touch-qa` merge profile on the combined `batch_sha`** to catch cross-PR integration regressions!
 4. **Green vs. Red Batch (Exact-Tree Identity at Landing):**
-   - **Green (preferred atomic advance):** Conditionally advance `main` from exact `base_sha` to the verified `batch_sha` (e.g., compare-and-swap / `git push --force-with-lease=refs/heads/main:<base_sha> <batch_sha>:refs/heads/main`) so `origin/main` cannot move mid-landing.
-   - **Green (if landing PRs sequentially via GitHub):** Pass `--batch-manifest batch-manifest.json` to `qa_merge_gate.py`, merge every PR with exact `--match-head-commit <sha>` in recorded order, and verify `git rev-parse origin/main^{tree} == batch_tree_sha` after the final merge (if any PR head moved or the resulting tree differs from `batch_tree_sha`, **stop and rebuild/revert** — never ship an untested tree!).
+   - **Green (preferred atomic advance):** Conditionally advance `main` from exact `base_sha` to the verified `batch_sha` (e.g., compare-and-swap: `git push --force-with-lease=refs/heads/main:<base_sha> origin <batch_sha>:refs/heads/main`) so `origin/main` cannot move mid-landing.
+   - **Green (if landing PRs sequentially via GitHub):** Pass `--batch-manifest batch-manifest.json` to `qa_merge_gate.py`, merge every PR with exact `--match-head-commit <sha>` in recorded order, then refresh `origin/main` (`git fetch origin main`) and verify `git rev-parse origin/main^{tree} == batch_tree_sha` (if any PR head moved or the resulting tree differs from `batch_tree_sha`, **stop and rebuild/revert** — never ship an untested tree!).
    - **Red:** Pull ONLY the failing PR back to its Task Thread, rebuild the batch with the remaining clean PRs immediately, and re-run. Never retry or skip flakes.
 5. **Approval Carry-Over Rule (Clean `main` Sync):**
    - After a wave lands, open branches merge `main` once (allowed by `qa_merge_gate.py` on non-protected feature branches).

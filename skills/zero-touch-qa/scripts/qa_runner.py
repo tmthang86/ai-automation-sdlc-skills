@@ -44,7 +44,25 @@ import contact_sheet as cs  # noqa: E402
 import run_envelope as re_env  # noqa: E402
 
 VALID_PLATFORMS = frozenset(
-    {"web", "ios", "android", "macos-appkit", "macos-swiftui", "desktop", "electron", "flutter", "cli-api"}
+    {
+        "web",
+        "ios",
+        "android",
+        "react-native",
+        "macos-appkit",
+        "macos-swiftui",
+        "windows",
+        "linux",
+        "desktop",
+        "electron",
+        "tauri",
+        "flutter",
+        "cli-api",
+        "backend-api",
+        "library",
+        "data-ml",
+        "custom",
+    }
 )
 VALID_SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
 SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")

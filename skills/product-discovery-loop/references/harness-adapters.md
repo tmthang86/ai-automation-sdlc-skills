@@ -7,17 +7,28 @@ Use the **shipped, tested wrapper** [scripts/run_discovery.sh](../scripts/run_di
 - **Fast / Vision model:** Explorer Phase 1 & Phase 3 (fresh session, 2–3 turns).
 - **Strong reasoning model (<= 1x/day):** Judge Mode 2B (clean context, never resumed across days).
 
+## 0. Any Custom CLI / Local Model / IDE (`--harness custom` — Zero Vendor Lock-In)
+Plug in **any** agent CLI, local/self-hosted model wrapper, OpenCode, Aider, or custom CI runner without modifying `run_discovery.sh`. Both commands receive `DISCOVERY_PROMPT`, `DISCOVERY_RUN_ID`, `DISCOVERY_GATE_FILE`, `DISCOVERY_SKILL_DIR`, and `DISCOVERY_DELIVERY` in their environment, while `run_discovery.sh` still enforces the `flock` reservation, post-run read-only `git` integrity snapshot, and `finalize-run` trap:
+```bash
+<SKILL_DIR>/scripts/run_discovery.sh \
+  --repo /path/to/repo --harness custom --no-quota-check \
+  --explorer-cmd 'my-agent-cli --read-only --prompt "$DISCOVERY_PROMPT"' \
+  --judge-cmd 'my-strong-model-cli --prompt "$DISCOVERY_PROMPT"'
+```
+
 ## 1. Claude Code (`claude`)
 ```bash
-~/.claude/skills/product-discovery-loop/scripts/run_discovery.sh \
+<SKILL_DIR>/scripts/run_discovery.sh \
   --repo /path/to/repo --harness claude --quota-pct "${QUOTA_PCT}"
-# (Use `--no-quota-check` only for explicit local/unmetered runs.)
+# Override tool allowlists for non-Node/Playwright runners (Go/Rust/Swift/Flutter) or non-GitHub trackers:
+#   --explorer-allowed-tools "Read,Glob,Grep,Write,Bash(python3 *),Bash(cargo *)" \
+#   --judge-allowed-tools "Read,Glob,Grep,Write,Bash(python3 *)"
 ```
-Passes scoped `--allowedTools` (`Read,Glob,Grep,Write,Bash(python3 *),Bash(node *),Bash(npx playwright *)` for Explorer; `Bash(python3 *),Bash(gh issue *)` for Judge) and `--max-budget-usd` caps; fails loudly if any file outside `.discovery/state/` is modified.
+Passes scoped `--allowedTools` and `--max-budget-usd` caps; fails loudly if any file outside `.discovery/state/` is modified.
 
 ## 2. Codex CLI (`codex`)
 ```bash
-~/.agents/skills/product-discovery-loop/scripts/run_discovery.sh \
+<SKILL_DIR>/scripts/run_discovery.sh \
   --repo /path/to/repo --harness codex --quota-pct "${QUOTA_PCT}"
 ```
 Runs Explorer and Judge in two separate `codex exec --sandbox workspace-write` sessions (recommended inside a disposable worktree) with post-run `git status` enforcement.

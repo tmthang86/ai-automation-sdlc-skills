@@ -25,10 +25,10 @@ Use this skill whenever implementing features or bug fixes, planning waves, revi
 
 1. **Coordinator:** Holds the product goal, wave plan, and `REGISTER.md` (allocating monotonic `ADR`, `MIG`, and `REG` IDs). Gives each Task Thread **one independently verifiable outcome** in one isolated worktree/PR with disjoint files/schemas/wire types. Never opens separate PO/BA/SA/planner threads (designer only for new screens/redesigns) and never re-reads diffs a fresh reviewer audited.
 2. **Task Thread (One Session, End-to-End):** Owns analysis, Spec-First commit, acceptance/unit/integration tests, implementation, fast local gate, and Draft PR in **one continuous session** (read once, preserve prompt cache).
-3. **Fresh Cross-Model Reviewer:** Always starts in a **clean context** without the author's transcript, preferring a different model family at high effort. **Authors and implementers never approve their own work.**
+3. **Fresh Independent Reviewer (Vendor-Agnostic):** Always starts in a **clean context** without the author's transcript, preferring a different model family at high reasoning effort when multiple providers are available — or a clean-context reviewer on your configured provider, local/OSS model, custom CLI, or human reviewer (zero lock-in to any single vendor). **Authors and implementers never approve their own work.**
 4. **Clean-Context QC (Milestones / Pre-Release / `qc-check`):** Black-box verification on the real build (delegates to `zero-touch-qa` and/or `virtual-customer-lab` when installed).
 
-*(In a 1-agent repo without a separate Coordinator, follow **Solo-Session Mode** in `review-and-takeover.md`: same Spec-First + `REG-xxx` + fast checks, and still invoke an external clean-context reviewer CLI for Normal/Sensitive PRs before merge.)*
+*(In a 1-agent repo without a separate Coordinator, follow **Solo-Session Mode** in `review-and-takeover.md`: same Spec-First + `REG-xxx` + fast checks, and still invoke a separate clean-context reviewer — any configured CLI/subagent/model or human — for Normal/Sensitive PRs before merge.)*
 
 ## Core Invariants (Always Enforced)
 

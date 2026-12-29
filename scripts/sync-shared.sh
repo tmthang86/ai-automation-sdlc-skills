@@ -18,6 +18,7 @@ sync_one() {
 
 sync_one "${ROOT}/shared/contact_sheet.py" "${ROOT}/skills/zero-touch-qa/scripts/contact_sheet.py"
 sync_one "${ROOT}/shared/contact_sheet.py" "${ROOT}/skills/product-discovery-loop/scripts/contact_sheet.py"
+sync_one "${ROOT}/shared/contact_sheet.py" "${ROOT}/skills/virtual-customer-lab/scripts/contact_sheet.py"
 sync_one "${ROOT}/shared/run_envelope.py" "${ROOT}/skills/zero-touch-qa/scripts/run_envelope.py"
 sync_one "${ROOT}/shared/run_envelope.py" "${ROOT}/skills/product-discovery-loop/scripts/run_envelope.py"
 sync_one "${ROOT}/shared/run_envelope.py" "${ROOT}/skills/virtual-customer-lab/scripts/run_envelope.py"

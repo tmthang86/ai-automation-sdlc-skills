@@ -37,11 +37,13 @@
 
 ---
 
-## 3. Multi-Harness Execution Mapping
+## 3. Multi-Harness Execution Mapping (Vendor-Agnostic)
 
-| Concept | Antigravity (`agy`) | Claude Code (`claude`) | Codex CLI (`codex`) | AgentDesk |
-| :--- | :--- | :--- | :--- | :--- |
-| **Task Thread** | Dedicated branch/worktree or `invoke_subagent` (`Workspace: "branch"`) | Isolated `git worktree` + `claude` session | Isolated `git worktree` + `codex` session | Native `thread_start` (`role: dev`, auto-worktree) |
-| **Fresh Reviewer** | Clean subagent or external `codex exec` / `claude -p` (no author transcript) | `claude -p --permission-mode plan` or `codex exec --sandbox read-only` | `codex exec --sandbox read-only` or `claude -p` | Native `role: reviewer` + `review_verdict` |
-| **Round 2+ Takeover** | Resume reviewer on its own worktree -> Task Thread `--ff-only` | Resume reviewer CLI -> Task Thread `--ff-only` | Resume reviewer -> Task Thread `--ff-only` | Message Round N reviewer (Turn 2) -> Task Thread `--ff-only` -> resolve -> fresh Round N+1 |
-| **Safety Floor** | `ask_question` / blocking user prompt | Blocking prompt | Blocking prompt | Native `ask_user` card (Phone/Web) |
+Works with **any** agent harness, IDE, model provider, or Git host (GitHub, GitLab, Bitbucket, Gitea, self-hosted). Examples below are illustrative — never required:
+
+| Concept | Any CLI / IDE / Local Model (Generic) | Antigravity (`agy`) | Claude Code (`claude`) | Codex CLI (`codex`) | AgentDesk |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Task Thread** | Isolated `git worktree` + your preferred agent/editor | Dedicated branch/worktree or `invoke_subagent` | Isolated `git worktree` + `claude` | Isolated `git worktree` + `codex` | Native `thread_start` (`role: dev`) |
+| **Fresh Reviewer** | Any fresh clean-context session/subagent/CLI (distinct model family preferred; same provider clean context or human OK) | Clean subagent or external reviewer CLI | `claude -p --permission-mode plan` or external CLI | `codex exec --sandbox read-only` or external CLI | Native `role: reviewer` + `review_verdict` |
+| **Round 2+ Takeover** | Run Turn 2 fixer in reviewer worktree -> Task Thread `--ff-only` | Resume reviewer worktree -> Task Thread `--ff-only` | Resume reviewer CLI -> Task Thread `--ff-only` | Resume reviewer -> Task Thread `--ff-only` | Message Round N reviewer (Turn 2) -> `--ff-only` -> fresh Round N+1 |
+| **Safety Floor** | Blocking owner confirmation prompt / PR approval | `ask_question` / blocking user prompt | Blocking prompt | Blocking prompt | Native `ask_user` card |

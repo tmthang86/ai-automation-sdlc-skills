@@ -46,25 +46,26 @@ Antigravity sends `{"toolCall": {"args": {"CommandLine": "...", "Cwd": "..."}}}`
 }
 ```
 
-### Codex CLI / Wrapper Pre-Merge Guard (`--hook-format codex` — exit `2` + JSON denial on stderr)
-Codex CLI does not share Claude's `.claude/settings.json` schema; invoke `--hook-format codex` from a Codex pre-merge wrapper or shell guard (reads `{"arguments": {"CommandLine": "..."}}` or `{"command": "..."}` on stdin, emits `{"decision":"deny","reason":"..."}` on stderr, and exits `2` on block):
+### Generic / Custom Harness, Git Wrapper, or Codex CLI (`--hook-format generic` or `codex` — exit `2` + JSON denial on stderr)
+Use `--hook-format generic` (or `codex`) for **any** custom agent harness, IDE hook, shell wrapper, or CI guard (reads `{"command": "..."}`, `{"CommandLine": "..."}`, `{"arguments": {"CommandLine": "..."}}`, or `{"tool_input": {"command": "..."}}` on stdin, emits `{"decision":"deny","reason":"..."}` on stderr, and exits `2` on block):
 ```bash
-printf '{"command":"gh pr merge 42 --squash --match-head-commit %s"}\n' "$HEAD_SHA" | \
-  python3 ~/.agents/skills/zero-touch-qa/scripts/qa_merge_gate.py \
-    --hook-stdin --hook-format codex \
+printf '{"command":"git merge feature/x"}\n' | \
+  python3 <SKILL_DIR>/scripts/qa_merge_gate.py \
+    --hook-stdin --hook-format generic \
     --report dist/qa-reports/latest-merge-summary.json
 ```
 
 ### Merge Flow Interoperability Rules
-- **`gh pr merge`:** Always pass `--match-head-commit <exact_sha>` so GitHub refuses merges if a commit lands between hook check and execution.
-- **`git merge <ref>`:** Resolves the incoming `<ref>` commit SHA (not destination HEAD!) and requires `HEAD` to be an ancestor of `<ref>` (so no untested 3-way tree is synthesized) unless `--batch-manifest` is provided.
+- **`gh pr merge` (GitHub) / `git merge <ref>` (any Git host — GitHub, GitLab, Bitbucket, Gitea, self-hosted):** For `gh pr merge`, pass `--match-head-commit <exact_sha>`. For `git merge <ref>`, `qa_merge_gate.py` resolves the incoming `<ref>` commit SHA and requires `HEAD` to be an ancestor of `<ref>` unless `--batch-manifest` is provided.
 - **Lean SDLC allowances:** On non-protected feature branches, standalone `git merge --ff-only` (Round 2+ Reviewer Takeover), `git merge --continue` (finishing a conflicted feature-branch sync), and `git merge main` / `origin/main` (post-wave sync) pass without blocking.
 - **`git pull` on protected branches:** `git pull` (including `git pull --ff-only origin main`) on `main`/`master` is blocked by default because it merges unverified remote commits directly; run `git fetch` first, then merge a QA-verified commit SHA.
 - **Wave Batch CI & Low-risk PRs:** Pass `--batch-manifest batch-manifest.json` when landing PRs tested together on `batch_sha`. For docs-only (`Low`) PRs (never control files like `AGENTS.md`/`SKILL.md`), either define a lightweight `docs` profile in `qa-engine.json` (`--allow-profile docs`) or land via protected-branch CI.
-- **Standalone merges & defense-in-depth scope:** Only standalone merges/`git pull` commands (or those preceded strictly by read-only allowlisted commands: `echo`, `printf`, `true`, `:`, and `git status`/`diff`/`log`/`rev-parse`/`show`/`ls-files`/`merge-base`) are eligible for feature-branch exemptions; chained state-changing prefixes (e.g. `git checkout ... && git merge ...`, `cd ... && git pull`, `git fetch && git merge ...`) fail closed so each merge or pull runs as an unambiguous standalone command. Local PreToolUse hooks are defense-in-depth for standard CLI invocations; protected-branch CI remains the authoritative server-side merge gate against arbitrary scripts/APIs.
+- **Standalone merges & defense-in-depth scope:** Only standalone merges/`git pull` commands (or those preceded strictly by read-only allowlisted commands: `echo`, `printf`, `true`, `:`, and `git status`/`diff`/`log`/`rev-parse`/`show`/`ls-files`/`merge-base`) are eligible for feature-branch exemptions; chained state-changing prefixes fail closed. Local PreToolUse hooks are defense-in-depth; protected-branch CI remains the authoritative server-side merge gate.
 
-## 3. Running Layer 4 Parallel Specialist Auditors
-- **Antigravity:** `run_workflow` (`parallel()` over `required_auditor_groups`) or parallel `invoke_subagent` calls inspecting each group's Contact Sheet PNG(s) + raw zoom when needed.
-- **Claude Code:** Parallel `Agent` subagents reading each group's Contact Sheet PNG(s) and writing `<report_dir>/runs/<run_id>/auditors/<group_id>.json`.
-- **Codex CLI:** `codex exec --sandbox read-only --output-schema <SKILL_DIR>/schemas/bug-report.schema.json` (schema is 100% strict-mode compliant: `additionalProperties: false` and all keys required).
+## 3. Running Layer 4 Parallel Specialist Auditors (Vendor-Agnostic, GUI Apps Only)
+Any vision-capable model, IDE subagent, local multimodal model, or custom CLI can run L4 as long as it inspects each group's Contact Sheet PNG(s) (+ raw zoom when needed) and writes strict JSON matching `<SKILL_DIR>/schemas/bug-report.schema.json` (standard JSON Schema Draft 2020-12) to `<report_dir>/runs/<run_id>/auditors/<group_id>.json`:
+- **Any Generic Harness / Custom CLI / IDE:** Launch 1 clean subagent/invocation per `required_auditor_groups` entry with that group's Contact Sheet PNG(s) + `run_id` + `commit_sha`.
+- **Antigravity:** `run_workflow` (`parallel()`) or parallel `invoke_subagent` calls.
+- **Claude Code:** Parallel `Agent` subagents writing `<report_dir>/runs/<run_id>/auditors/<group_id>.json`.
+- **Codex CLI:** `codex exec --sandbox read-only --output-schema <SKILL_DIR>/schemas/bug-report.schema.json`.
 - **AgentDesk:** Run from Task Thread or dedicated `role: qc` thread on its isolated worktree/VM and paste `qa_merge_gate.py` verbatim output into the PR body.

@@ -1333,7 +1333,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--allow-fast", action="store_true")
     parser.add_argument("--allow-dirty", action="store_true")
     parser.add_argument("--hook-stdin", action="store_true", help="PreToolUse hook mode: gate real merge commands")
-    parser.add_argument("--hook-format", choices=["antigravity", "claude", "codex"], default="antigravity")
+    parser.add_argument(
+        "--hook-format",
+        choices=["antigravity", "claude", "codex", "generic"],
+        default="antigravity",
+        help="Hook denial output format (`generic` emits JSON on stderr and exits 2 for any custom harness/CI/git wrapper)",
+    )
     args = parser.parse_args(argv)
 
     try:

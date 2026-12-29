@@ -414,6 +414,77 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
             )
             self.assertEqual(r_desk.returncode, 0, r_desk.stderr)
 
+            # 9. Native local-non-web mode works cleanly WITHOUT any fake loopback base_url,
+            #    while STILL failing closed on goto/HTTP calls when allowed_hosts is empty!
+            non_web_cfg = {
+                "schema_version": "2.2",
+                "environment": {
+                    "mode": "local-non-web",
+                    "base_url": "",
+                    "allowed_hosts": [],
+                    "healthcheck_url": "",
+                    "watch_paths": ["src/"],
+                },
+                "delivery": {"channel": "local-digest"},
+            }
+            (repo / ".discovery" / "surface-map.json").write_text(json.dumps(non_web_cfg), encoding="utf-8")
+            self.assertTrue(dp.validate_environment(non_web_cfg)[0])
+            self.assertTrue(dp.evaluate_action({"op": "click", "name": "Inspect Settings"}, non_web_cfg)[0])
+            self.assertFalse(dp.evaluate_action({"op": "goto", "url": "https://example.com"}, non_web_cfg)[0])
+            self.assertFalse(dp.evaluate_request("GET", "http://127.0.0.1:8080/health", non_web_cfg)[0])
+
+            # 10. Vendor-agnostic `--harness custom` fails closed without commands, succeeds cleanly when read-only,
+            #     and fails with exit 3 if custom explorer mutates a product file!
+            r_custom_missing = subprocess.run(
+                ["bash", str(wrapper), "--repo", str(repo), "--harness", "custom", "--no-quota-check"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_custom_missing.returncode, 2)
+            self.assertIn("requires both --explorer-cmd and --judge-cmd", r_custom_missing.stderr)
+
+            r_custom_ok = subprocess.run(
+                [
+                    "bash",
+                    str(wrapper),
+                    "--repo",
+                    str(repo),
+                    "--harness",
+                    "custom",
+                    "--no-quota-check",
+                    "--force",
+                    "--explorer-cmd",
+                    'test -n "$DISCOVERY_RUN_ID" && test "$DISCOVERY_DELIVERY" = "local-digest" && echo explorer-ok',
+                    "--judge-cmd",
+                    'test -n "$DISCOVERY_PROMPT" && echo judge-ok',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_custom_ok.returncode, 0, r_custom_ok.stderr)
+            self.assertIn("Completed cleanly", r_custom_ok.stdout)
+
+            r_custom_mut = subprocess.run(
+                [
+                    "bash",
+                    str(wrapper),
+                    "--repo",
+                    str(repo),
+                    "--harness",
+                    "custom",
+                    "--no-quota-check",
+                    "--force",
+                    "--explorer-cmd",
+                    "echo mut >> src/app.txt",
+                    "--judge-cmd",
+                    "echo judge-ok",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_custom_mut.returncode, 3, r_custom_mut.stderr)
+            self.assertIn("SECURITY VIOLATION", r_custom_mut.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

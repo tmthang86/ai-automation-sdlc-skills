@@ -764,6 +764,36 @@ class QaRunnerAndGateTests(unittest.TestCase):
             )
             self.assertEqual(r_gh_pinned.returncode, 0, r_gh_pinned.stderr)
 
+            # Vendor-agnostic `--hook-format generic` exits 2 with JSON denial on stderr when blocking!
+            r_gen_deny = subprocess.run(
+                [sys.executable, str(QA_SCRIPTS / "qa_merge_gate.py"), "--hook-stdin", "--hook-format", "generic"],
+                input=json.dumps({"command": "gh pr merge 42 -R o/r", "cwd": str(repo)}),
+                env=mock_env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(r_gen_deny.returncode, 2)
+            gen_payload = json.loads(r_gen_deny.stderr)
+            self.assertEqual(gen_payload["decision"], "deny")
+
+    def test_universal_non_ui_and_cross_platform_manifests_validate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            for plat in ("backend-api", "library", "react-native", "tauri", "windows", "linux", "data-ml", "custom"):
+                manifest = {
+                    "schema_version": "2.2",
+                    "project": f"Demo-{plat}",
+                    "platform": plat,
+                    "report_dir": "dist/qa-reports",
+                    "layers": {"regression_gate": {"command": [sys.executable, "-c", "print('ok')"]}},
+                    "profiles": {
+                        "starter": {"layers": ["regression_gate"], "allow_fast": True, "require_auditors": False, "require_clean_tree": False},
+                        "merge": {"layers": ["regression_gate"], "allow_fast": False, "require_auditors": False, "require_clean_tree": True},
+                    },
+                }
+                errs = qr.validate_manifest(manifest, repo)
+                self.assertEqual(errs, [], f"Platform {plat} failed validation: {errs}")
+
 
 if __name__ == "__main__":
     unittest.main()

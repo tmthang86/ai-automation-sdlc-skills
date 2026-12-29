@@ -29,7 +29,8 @@ from urllib.parse import urljoin, urlparse
 
 SAFE_OPS = frozenset({"goto", "click", "fill_search", "scroll", "key_nav", "wait", "snapshot"})
 SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-ALLOWED_ENV_MODES = frozenset({"local", "staging", "preview"})
+ALLOWED_ENV_MODES = frozenset({"local", "local-non-web", "staging", "preview"})
+NON_WEB_TARGET_TYPES = frozenset({"native", "desktop", "mobile", "cli", "library", "headless"})
 
 # Plain substring/word-boundary phrases (casefolded at runtime; safe to export to JS without `(?i)`).
 DEFAULT_DENY_PHRASES_EN: Tuple[str, ...] = (
@@ -181,11 +182,32 @@ def check_origin(url: str, config: Dict[str, Any]) -> Tuple[bool, str]:
     return True, "allowed"
 
 
-def validate_environment(config: Dict[str, Any]) -> Tuple[bool, str]:
-    """Validate both environment.mode and environment.base_url against allowed_hosts."""
+def _is_non_web_local(config: Dict[str, Any]) -> bool:
     env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
+    mode = str(env_cfg.get("mode") or "").strip().lower()
+    target_type = str(env_cfg.get("target_type") or "").strip().lower()
+    if mode == "local-non-web":
+        return True
+    return mode == "local" and target_type in NON_WEB_TARGET_TYPES
+
+
+def validate_environment(config: Dict[str, Any]) -> Tuple[bool, str]:
+    """Validate environment.mode and (for web/HTTP targets) base_url against allowed_hosts.
+
+    Non-web local targets (`mode: "local-non-web"` or `mode: "local"` with
+    `target_type` in native/desktop/mobile/cli/library/headless) may omit `base_url`
+    without needing a fake loopback URL; any `goto` or HTTP request STILL fails closed
+    unless `allowed_hosts` explicitly permits the host.
+    """
+    env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
+    mode = str(env_cfg.get("mode") or "").strip().lower()
+    if mode not in ALLOWED_ENV_MODES:
+        return False, f"environment.mode={mode!r} is forbidden (must be one of {sorted(ALLOWED_ENV_MODES)})"
+
     base_url = str(env_cfg.get("base_url") or "").strip()
     if not base_url:
+        if _is_non_web_local(config):
+            return True, "allowed_local_non_web"
         return False, "environment.base_url is missing (fail-closed)"
     return check_origin(base_url, config)
 

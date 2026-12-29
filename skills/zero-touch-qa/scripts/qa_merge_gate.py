@@ -351,7 +351,9 @@ def _split_shell_segments(cleaned: str) -> Tuple[List[Tuple[str, List[str]]], bo
             if cur:
                 segments.append((prev_sep, cur))
                 cur = []
-            prev_sep = tok
+                prev_sep = tok
+            else:
+                prev_sep += tok
             i += 1
             continue
         # Redirection operator (`>`, `>>`, `<`, `<<`, `<<<`, `>&`, `<&`, `&>`, `&>>`, `<>`)
@@ -402,9 +404,14 @@ def _unwrap_segment(seg: List[str]) -> Tuple[List[str], bool, bool]:
             if wrapper == "timeout":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
+                    if flag == "--":
+                        break
                     if flag in ("-k", "-s", "--kill-after", "--signal") and out:
                         out.pop(0)
-                    elif flag.startswith(("--kill-after=", "--signal=")) or flag in ("--preserve-status", "--foreground", "-v", "--verbose"):
+                    elif (
+                        flag.startswith(("-k", "-s", "--kill-after=", "--signal="))
+                        or flag in ("--preserve-status", "--foreground", "-v", "--verbose")
+                    ):
                         pass
                     else:
                         unrecognised_opt = True
@@ -413,18 +420,30 @@ def _unwrap_segment(seg: List[str]) -> Tuple[List[str], bool, bool]:
             elif wrapper == "nice":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
+                    if flag == "--":
+                        break
                     if flag in ("-n", "--adjustment") and out:
                         out.pop(0)
-                    elif flag.startswith("--adjustment=") or (len(flag) > 1 and flag[1:].isdigit()):
+                    elif (
+                        flag.startswith(("-n", "--adjustment="))
+                        or (len(flag) > 1 and flag[1:].isdigit())
+                    ):
                         pass
                     else:
                         unrecognised_opt = True
             elif wrapper == "xargs":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
+                    if flag == "--":
+                        break
                     if flag in ("-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-J", "-R") and out:
                         out.pop(0)
-                    elif flag in ("-0", "-r", "-t", "-p", "-x", "--no-run-if-empty"):
+                    elif (
+                        (len(flag) > 2 and flag[:2] in ("-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-J", "-R"))
+                        or flag.startswith(("--max-args=", "--max-procs=", "--replace=", "--delimiter=", "--arg-file="))
+                        or flag in ("--no-run-if-empty", "--null", "--verbose", "--interactive")
+                        or (flag.startswith("-") and not flag.startswith("--") and set(flag[1:]) <= set("0rtpxo"))
+                    ):
                         pass
                     else:
                         unrecognised_opt = True
@@ -501,8 +520,12 @@ def _unwrap_segment(seg: List[str]) -> Tuple[List[str], bool, bool]:
                         if flag == "-D":
                             tainted = True
                         out.pop(0)
-                    elif flag in ("-E", "-n", "-H", "-P", "-S", "-k", "-K", "-v"):
-                        pass
+                    elif (
+                        (len(flag) > 2 and flag[:2] in ("-u", "-g", "-C", "-D"))
+                        or (flag.startswith("-") and not flag.startswith("--") and set(flag[1:]) <= set("EnHPSkKv"))
+                    ):
+                        if flag.startswith("-D"):
+                            tainted = True
                     else:
                         unrecognised_opt = True
                 while out and "=" in out[0] and not out[0].startswith("-"):
@@ -536,7 +559,7 @@ def _parse_git_prefix(rest: List[str]) -> Tuple[Optional[str], str, List[str], b
             if target_dir is None or os.path.isabs(d):
                 target_dir = d
             else:
-                target_dir = os.path.normpath(os.path.join(target_dir, d))
+                target_dir = os.path.join(target_dir, d)
             i += 2
         elif tok in ("--git-dir", "--work-tree", "--namespace") and i + 1 < len(rest):
             dynamic_ctx = True
@@ -587,13 +610,15 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
 
     for prev_sep, raw_seg in segments:
         seg, wrap_tainted, unrec_opt = _unwrap_segment(raw_seg)
-        if unrec_opt and _RAW_MERGE_HINT_RE.search(cmd):
-            merges.append(
-                {
-                    "kind": "unparseable_merge",
-                    "reason": "Unrecognised wrapper option on command containing merge-like token (fail-closed)",
-                }
-            )
+        if unrec_opt:
+            seg_text = " ".join(raw_seg)
+            if _RAW_MERGE_HINT_RE.search(seg_text):
+                merges.append(
+                    {
+                        "kind": "unparseable_merge",
+                        "reason": "Unrecognised wrapper option on command segment containing merge-like token (fail-closed)",
+                    }
+                )
             context_tainted = True
             continue
         if not seg:
@@ -635,7 +660,7 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                         unwrapped_any = True
                     break
                 i += 1
-            if not unwrapped_any and prev_sep in ("|", "|&") and _RAW_MERGE_HINT_RE.search(cmd):
+            if not unwrapped_any and ("|" in prev_sep.replace("||", "")) and _RAW_MERGE_HINT_RE.search(cmd):
                 merges.append(
                     {
                         "kind": "unparseable_merge",

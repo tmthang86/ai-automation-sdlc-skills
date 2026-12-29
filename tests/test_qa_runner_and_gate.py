@@ -372,12 +372,21 @@ class QaRunnerAndGateTests(unittest.TestCase):
             self.assertEqual(latest_qa["layers_executed"][0]["status"], "TIMEOUT")
 
     def test_shell_parser_antigravity_payload_and_incoming_ref_sha_verification(self) -> None:
-        # Non-merges (including Opus R5 P3-1 regression: non-piped bash after pull/commit MUST NOT false-deny!)
-        self.assertEqual(qmg.inspect_merge_commands("git status"), [])
-        self.assertEqual(qmg.inspect_merge_commands("git merge-base main HEAD"), [])
-        self.assertEqual(qmg.inspect_merge_commands('git commit -m "avoid git merge issues"'), [])
-        self.assertEqual(qmg.inspect_merge_commands("docker pull alpine && bash start.sh"), [])
-        self.assertEqual(qmg.inspect_merge_commands("git commit -m 'merge docs' && bash scripts/sync-shared.sh"), [])
+        # Non-merges (Opus R5 P3-1 + Opus R6 R2: attached short opts & bundled wrapper flags MUST NOT false-deny!)
+        for safe_cmd in (
+            "git status",
+            "git merge-base main HEAD",
+            'git commit -m "avoid git merge issues"',
+            "docker pull alpine && bash start.sh",
+            "git commit -m 'merge docs' && bash scripts/sync-shared.sh",
+            "git diff --name-only $(git merge-base main HEAD) | xargs -n1 eslint",
+            "git diff --name-only $(git merge-base main HEAD) | xargs -I{} echo {}",
+            "cat images.txt | xargs -P4 -n 1 docker pull",
+            "nice -n10 docker pull x",
+            "timeout -k5 60 docker pull x",
+            "sudo -nE docker pull x",
+        ):
+            self.assertEqual(qmg.inspect_merge_commands(safe_cmd), [], f"False positive on safe cmd: {safe_cmd}")
 
         # Complex shell forms (Opus F2, P1-2, P2-1, P2-2 + Astra R2-F02, R3-F02)
         self.assertEqual(qmg.inspect_merge_commands("echo hi\ngit merge feat/x")[0]["refs"], ["feat/x"])
@@ -417,6 +426,10 @@ class QaRunnerAndGateTests(unittest.TestCase):
         self.assertEqual(qmg.inspect_merge_commands("echo feat | xargs git merge")[0]["kind"], "git_merge")
         self.assertEqual(qmg.inspect_merge_commands('bash <<< "git merge feat"')[0]["refs"], ["feat"])
         self.assertEqual(qmg.inspect_merge_commands('echo "git merge feat" | bash')[0]["kind"], "unparseable_merge")
+        # Opus R6 R1: pipe followed by newline or subshell `(` MUST still be detected as piped shell!
+        self.assertEqual(qmg.inspect_merge_commands('echo "git merge feat" |\n  bash')[0]["kind"], "unparseable_merge")
+        self.assertEqual(qmg.inspect_merge_commands('echo "gh pr merge 1 --admin" |\nsh')[0]["kind"], "unparseable_merge")
+        self.assertEqual(qmg.inspect_merge_commands('echo "git merge feat" | (bash)')[0]["kind"], "unparseable_merge")
         self.assertEqual(qmg.inspect_merge_commands("cat <(git merge feat)")[0]["refs"], ["feat"])
         self.assertEqual(qmg.inspect_merge_commands("git pull --ff-only origin feat")[0]["kind"], "git_pull")
         # Opus R5 P2-2 / P2-3: aliases, rebase, commit+pinned-SHA, env -C, GIT_DIR, repeated -C, builtin cd
@@ -426,7 +439,7 @@ class QaRunnerAndGateTests(unittest.TestCase):
         self.assertTrue(qmg.inspect_merge_commands("env -C /tmp/main git merge --ff-only topic")[0]["context_tainted"])
         self.assertTrue(qmg.inspect_merge_commands("GIT_DIR=/tmp/main/.git git merge --ff-only topic")[0]["context_tainted"])
         self.assertTrue(qmg.inspect_merge_commands("builtin cd /tmp/main && git merge --ff-only topic")[0]["context_tainted"])
-        self.assertEqual(qmg.inspect_merge_commands("git -C /tmp/main -C . merge --ff-only topic")[0]["repo_dir"], "/tmp/main")
+        self.assertEqual(qmg.inspect_merge_commands("git -C /tmp/main -C . merge --ff-only topic")[0]["repo_dir"], "/tmp/main/.")
         self.assertEqual(qmg.inspect_merge_commands("gh api -X PUT repos/o/r/pulls/$PR/merge")[0]["kind"], "gh_api_merge")
         self.assertEqual(qmg.inspect_merge_commands("gh api -X POST repos/o/r/merges")[0]["kind"], "gh_api_merge")
 

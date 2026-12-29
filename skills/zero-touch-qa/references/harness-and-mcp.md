@@ -8,6 +8,7 @@
 Use protected-branch CI as the authoritative server-side gate. For local PreToolUse safety hooks, ALWAYS pass the matching `--hook-format` so denials actually block:
 
 ### Antigravity (`.agents/hooks.json` — exit `0` + `{"decision":"deny"}`)
+Antigravity sends `{"toolCall": {"args": {"CommandLine": "...", "Cwd": "..."}}}` (or top-level `cwd`) and resolves relative hook paths from `.agents/`. `qa_merge_gate.py` extracts `toolCall.args.CommandLine` and resolves relative `--repo` / `--report` paths against payload `cwd`:
 ```json
 {
   "qa-merge-guard": {
@@ -45,7 +46,20 @@ Use protected-branch CI as the authoritative server-side gate. For local PreTool
 }
 ```
 
-*(Note: `qa_merge_gate.py` explicitly allows `git merge --ff-only` required by `lean-sdlc` Round 2+ Reviewer Takeover and resolves PR head SHAs for `gh pr merge`.)*
+### Codex CLI / Wrapper Pre-Merge Guard (`--hook-format codex` — exit `2` + JSON denial on stderr)
+Codex CLI does not share Claude's `.claude/settings.json` schema; invoke `--hook-format codex` from a Codex pre-merge wrapper or shell guard (reads `{"arguments": {"CommandLine": "..."}}` or `{"command": "..."}` on stdin, emits `{"decision":"deny","reason":"..."}` on stderr, and exits `2` on block):
+```bash
+printf '{"command":"gh pr merge 42 --squash --match-head-commit %s"}\n' "$HEAD_SHA" | \
+  python3 ~/.agents/skills/zero-touch-qa/scripts/qa_merge_gate.py \
+    --hook-stdin --hook-format codex \
+    --report dist/qa-reports/latest-merge-summary.json
+```
+
+### Merge Flow Interoperability Rules
+- **`gh pr merge`:** Always pass `--match-head-commit <exact_sha>` so GitHub refuses merges if a commit lands between hook check and execution.
+- **`git merge <ref>`:** Resolves the incoming `<ref>` commit SHA (not destination HEAD!) and requires `HEAD` to be an ancestor of `<ref>` (so no untested 3-way tree is synthesized) unless `--batch-manifest` is provided.
+- **Lean SDLC allowances:** On non-protected feature branches, `git merge --ff-only` (Round 2+ Reviewer Takeover) and `git merge main` / `origin/main` (post-wave sync) pass without blocking.
+- **Wave Batch CI & Low-risk PRs:** Pass `--batch-manifest batch-manifest.json` when landing PRs tested together on `batch_sha`. For docs-only (`Low`) PRs (never control files like `AGENTS.md`/`SKILL.md`), either define a lightweight `docs` profile in `qa-engine.json` (`--allow-profile docs`) or land via protected-branch CI.
 
 ## 3. Running Layer 4 Parallel Specialist Auditors
 - **Antigravity:** `run_workflow` (`parallel()` over `required_auditor_groups`) or parallel `invoke_subagent` calls inspecting each group's Contact Sheet PNG(s) + raw zoom when needed.

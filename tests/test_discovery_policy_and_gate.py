@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -49,8 +50,19 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
         self.assertTrue(dp.evaluate_action({"op": "click", "name": "", "test_id": "safe-theme-toggle"}, cfg)[0])
         self.assertTrue(dp.evaluate_action({"op": "goto", "url": "/dashboard"}, cfg)[0])
 
-        # Blocked EN + VI + nameless icon + external host + prod mode
-        for bad_label in ("Delete account", "Pay now", "Buy now", "Transfer funds", "Xóa tài khoản", "Thanh toán", "Đăng xuất", ""):
+        # Blocked EN + VI (NFC and NFD!) + "Gỡ bỏ" + nameless icon + external host + prod mode (F13 / R2-F09)
+        for bad_label in (
+            "Delete account",
+            "Pay now",
+            "Buy now",
+            "Transfer funds",
+            "Xóa tài khoản",
+            "Xo\u0301a ta\u0300i khoa\u0309n",  # Decomposed NFD Vietnamese!
+            "Gỡ bỏ thiết bị",
+            "Thanh toán",
+            "Đăng xuất",
+            "",
+        ):
             self.assertFalse(dp.evaluate_action({"op": "click", "name": bad_label}, cfg)[0], f"Should block {bad_label!r}")
 
         self.assertFalse(dp.evaluate_action({"op": "goto", "url": "https://prod.example.com/"}, cfg)[0])
@@ -63,13 +75,16 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
         self.assertFalse(dp.evaluate_request("POST", "/api/users/wipe", cfg)[0])
         self.assertFalse(dp.evaluate_request("DELETE", "/api/auth/login", cfg)[0])
 
-        # Production mode forbidden
+        # Production mode forbidden EVEN for click-only plans (R2-F09)!
         prod_cfg = {**cfg, "environment": {**cfg["environment"], "mode": "production"}}
         self.assertFalse(dp.check_origin("http://localhost:3000/", prod_cfg)[0])
+        ok_prod_plan, det_prod_plan = dp.validate_plan({"steps": [{"op": "click", "name": "Display settings"}]}, prod_cfg)
+        self.assertFalse(ok_prod_plan, det_prod_plan)
 
-        # Exported JS policy contains zero Python-only `(?i)` inline groups
+        # Exported JS policy contains zero Python-only `(?i)` inline groups and exports NFC normalization
         js_pol = dp.export_js_policy(cfg)
         self.assertNotIn("(?i)", json.dumps(js_pol))
+        self.assertEqual(js_pol["unicode_normalization"], "NFC")
 
     def test_gate_fail_closed_dot_watch_paths_reservation_and_recurrence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -99,14 +114,31 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
             self.assertEqual(res_cs["reason"], "state_corrupt_fail_closed")
             state_file.unlink()
 
-            # 4. Locked acquire-run prevents concurrent double-run; finalize-run marks weekly & advances SHA
+            # 4. Locked acquire-run prevents concurrent double-run; stale/empty finalize-run rejected with ZERO mutation (R2-F08)!
             code_a1, res_a1 = gc.acquire_run(repo=repo, state_file=state_file, watch_paths=[".github/"], no_quota_check=True, now_ts=t0)
             self.assertEqual(code_a1, gc.EXIT_RUN)
             code_a2, res_a2 = gc.acquire_run(repo=repo, state_file=state_file, watch_paths=[".github/"], no_quota_check=True, now_ts=t0 + 5)
             self.assertEqual(code_a2, gc.EXIT_SKIP)
             self.assertEqual(res_a2["reason"], "run_already_active")
 
+            with self.assertRaises(ValueError):
+                gc.finalize_run(state_file, run_id="stale-old-run", head_sha="deadbeef", now_ts=t0 + 10)
+            with self.assertRaises(ValueError):
+                gc.finalize_run(state_file, run_id="", head_sha=sha1, now_ts=t0 + 10)
+            # Active reservation & state MUST be untouched!
+            cur_state = gc.load_json_dict_strict(state_file)
+            self.assertEqual(cur_state["active_reservation"]["run_id"], res_a1["run_id"])
+            self.assertNotIn("last_sha", cur_state)
+
             gc.finalize_run(state_file, run_id=res_a1["run_id"], head_sha=sha1, outcome="completed", now_ts=t0 + 60)
+
+            # 4b. Quota-shed run at 85% (enhancement excluded) MUST NOT advance last_weekly_ts (F12 / R2-F17)!
+            state_q = root / "quota_shed.json"
+            c_qs, r_qs = gc.acquire_run(repo=repo, state_file=state_q, quota_raw=85, now_ts=t0)
+            self.assertEqual(c_qs, gc.EXIT_RUN)
+            self.assertFalse(r_qs["weekly_due"])
+            st_qs = gc.finalize_run(state_q, run_id=r_qs["run_id"], head_sha=sha1, outcome="completed", now_ts=t0 + 30)
+            self.assertNotIn("last_weekly_ts", st_qs)
 
             # Next check on clean repo after cooldown -> EXIT_SKIP (true 0-token idle day!)
             code_idle, res_idle = gc.evaluate_gate(repo=repo, state_file=state_file, watch_paths=[".github/"], no_quota_check=True, now_ts=t0 + 20 * 3600)
@@ -150,29 +182,81 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
             # `enh:a` was later APPROVED -> only `enh:b` remains suppressed!
             self.assertEqual([d["key"] for d in summ["rejected_or_deferred_memory"]], ["enh:b"])
 
-            # Weekly enhancement cap enforced transactionally in mark-triaged
+            # Weekly enhancement cap enforced transactionally via reserve-enhancements + mark-triaged (R2-F18)
+            r_enh1 = gc.reserve_enhancements(inbox, count=2, run_id="run-1", max_enhancements_per_week=2, now_ts=t0)
+            # Concurrent judge attempting another reservation MUST fail before filing external issues!
             with self.assertRaises(ValueError):
-                gc.append_triage_mark(inbox, triaged_obs_ids=["o1"], filed_enhancements=["#1", "#2", "#3"], max_enhancements_per_week=2, now_ts=t0)
+                gc.reserve_enhancements(inbox, count=1, run_id="run-2", max_enhancements_per_week=2, now_ts=t0 + 5)
+            # Reconciling reservation via mark-triaged succeeds cleanly!
+            gc.append_triage_mark(
+                inbox,
+                triaged_obs_ids=["o1"],
+                filed_enhancements=["#1", "#2"],
+                reservation_id=r_enh1["reservation_id"],
+                max_enhancements_per_week=2,
+                now_ts=t0 + 10,
+            )
+            with self.assertRaises(ValueError):
+                gc.append_triage_mark(inbox, triaged_obs_ids=["o2"], filed_enhancements=["#3"], max_enhancements_per_week=2, now_ts=t0 + 20)
 
-    def test_run_discovery_sh_fresh_clone_and_missing_quota_fail_loudly(self) -> None:
+    def test_run_discovery_sh_dry_run_isolation_and_corrupt_config_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             _init_git_repo(repo)
             wrapper = DISC_SCRIPTS / "run_discovery.sh"
 
-            # Missing quota MUST exit non-zero (exit 2), NEVER silently exit 0!
+            # 1. Missing quota MUST exit non-zero (exit 2), NEVER silently exit 0!
             r_noq = subprocess.run(["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run"], capture_output=True, text=True)
             self.assertEqual(r_noq.returncode, 2)
 
-            # Fresh clone (no .discovery/state/ yet) with --no-quota-check succeeds and records run!
+            # 2. Corrupt surface-map.json MUST fail closed with exit 2 (F8 / R2-F09)!
+            (repo / ".discovery").mkdir(parents=True, exist_ok=True)
+            (repo / ".discovery" / "surface-map.json").write_text("{corrupt json", encoding="utf-8")
+            r_badcfg = subprocess.run(
+                ["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run", "--no-quota-check"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_badcfg.returncode, 2)
+            (repo / ".discovery" / "surface-map.json").unlink()
+
+            # 3. Dry-run MUST verify gate and release reservation WITHOUT advancing last_sha / schedule state (F7 / R2-F17)!
             r1 = subprocess.run(["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run", "--no-quota-check"], capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertTrue((repo / ".discovery/state/last_run.json").is_file())
+            st = json.loads((repo / ".discovery/state/last_run.json").read_text(encoding="utf-8"))
+            self.assertNotIn("active_reservation", st)
+            self.assertNotIn("last_sha", st)
+            self.assertNotIn("last_weekly_ts", st)
 
-            # Second run immediately skips at 0 tokens (exit 0 with clean skip message)
+            # Second dry-run still runs (proving dry-run did NOT consume cooldown or SHA)!
             r2 = subprocess.run(["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run", "--no-quota-check"], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertIn("Clean 0-token skip", r2.stdout)
+            self.assertIn("Dry-run OK", r2.stdout)
+
+            # 4. Read-only trap catches re-editing an ALREADY-DIRTY file AND commits even when harness exits non-zero (F9 / R2-F16)!
+            (repo / "src" / "app.ts").write_text("export const v = 2; // pre-existing dirty edit\n", encoding="utf-8")
+            fake_bin = Path(td) / "fake_bin"
+            fake_bin.mkdir()
+            mock_claude = fake_bin / "claude"
+            mock_claude.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo 'export const v = 999; // tampered!' > src/app.ts\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+            mock_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            r_tamper = subprocess.run(
+                ["bash", str(wrapper), "--repo", str(repo), "--harness", "claude", "--no-quota-check"],
+                env=mock_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_tamper.returncode, 3, f"Expected exit 3 on tamper, got {r_tamper.returncode}: {r_tamper.stderr}")
+            self.assertIn("SECURITY VIOLATION", r_tamper.stderr)
+            st_after = json.loads((repo / ".discovery/state/last_run.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_after["last_outcome"], "failed")
+            self.assertNotIn("last_sha", st_after)
 
 
 if __name__ == "__main__":

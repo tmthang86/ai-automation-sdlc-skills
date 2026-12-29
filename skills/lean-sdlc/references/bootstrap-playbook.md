@@ -40,8 +40,9 @@ Create ONLY what is missing:
 4. **Worktree Helper (if parallel threads or heavy builds):**
    - `scripts/worktree.sh new <branch>` creating sibling worktrees with isolated build dirs (e.g., unique `CARGO_TARGET_DIR` per worktree).
 5. **Incremental Wiring (NEVER Unwires Other Frameworks!):**
+   Point to the installed `sdlc-setup` skill directory (e.g., `~/.agents/skills/sdlc-setup` or `~/.claude/skills/sdlc-setup`):
    ```bash
-   python3 ../sdlc-setup/scripts/wire_agents_md.py --repo . --add lean-sdlc
+   python3 ~/.agents/skills/sdlc-setup/scripts/wire_agents_md.py --repo . --add lean-sdlc
    ```
    *(If run standalone without `sdlc-setup`, note the `AGENTS.md` routing block manually.)*
 

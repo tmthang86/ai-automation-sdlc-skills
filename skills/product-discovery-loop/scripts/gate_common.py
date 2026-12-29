@@ -408,16 +408,35 @@ def acquire_run(
         now = _utc_now(now_ts)
         run_id = re_env.make_run_id()
         state = load_json_dict_strict(state_file)
+        allowed_lenses = list(payload.get("allowed_lenses") or [])
+        effective_weekly_due = bool(payload.get("weekly_due") and "enhancement" in allowed_lenses)
         state["active_reservation"] = {
             "run_id": run_id,
             "head_sha": payload["head_sha"],
-            "weekly_due": bool(payload.get("weekly_due")),
+            "weekly_due": effective_weekly_due,
+            "allowed_lenses": allowed_lenses,
             "reserved_at": now,
             "expires_at": now + float(reservation_ttl_sec),
         }
         atomic_write_json(state_file, state)
         payload["run_id"] = run_id
+        payload["weekly_due"] = effective_weekly_due
         return EXIT_RUN, payload
+
+
+def release_reservation(state_file: Path, *, run_id: str) -> Dict[str, Any]:
+    """Release an active reservation without mutating scheduling state (used by dry-run)."""
+    if not run_id or not run_id.strip():
+        raise ValueError("release_reservation requires a non-empty run_id")
+    with file_lock(state_file):
+        state = load_json_dict_strict(state_file)
+        res = state.get("active_reservation")
+        if not isinstance(res, dict) or res.get("run_id") != run_id:
+            active_id = res.get("run_id") if isinstance(res, dict) else None
+            raise ValueError(f"Active reservation mismatch: expected {active_id!r}, got {run_id!r}")
+        state.pop("active_reservation", None)
+        atomic_write_json(state_file, state)
+        return {"released": True, "run_id": run_id}
 
 
 def finalize_run(
@@ -428,19 +447,34 @@ def finalize_run(
     mode: str = "full",
     outcome: str = "completed",
     mark_weekly: Optional[bool] = None,
+    allow_unreserved: bool = False,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Atomically release reservation and record completion using gate's captured head_sha."""
+    """Atomically verify active reservation ownership and record completion."""
     with file_lock(state_file):
         now = _utc_now(now_ts)
         today = _utc_date(now)
         state = load_json_dict_strict(state_file)
 
-        res = state.get("active_reservation") if isinstance(state.get("active_reservation"), dict) else {}
-        captured_sha = head_sha or str(res.get("head_sha") or "")
-        should_mark_weekly = mark_weekly if mark_weekly is not None else bool(res.get("weekly_due", False))
-
-        if not run_id or res.get("run_id") == run_id:
+        res = state.get("active_reservation") if isinstance(state.get("active_reservation"), dict) else None
+        if res is None:
+            if not allow_unreserved:
+                raise ValueError("No active reservation to finalize (stale/duplicate finalize-run rejected)")
+            captured_sha = head_sha
+            should_mark_weekly = bool(mark_weekly) if mark_weekly is not None else False
+        else:
+            active_id = str(res.get("run_id") or "")
+            if not run_id or run_id != active_id:
+                raise ValueError(
+                    f"Reservation ownership mismatch: active run_id={active_id!r}, got {run_id!r} (zero state mutated)"
+                )
+            res_sha = str(res.get("head_sha") or "")
+            if head_sha and res_sha and head_sha != res_sha:
+                raise ValueError(
+                    f"Reservation head_sha mismatch: reserved={res_sha!r}, got={head_sha!r} (zero state mutated)"
+                )
+            captured_sha = res_sha or head_sha
+            should_mark_weekly = bool(mark_weekly) if mark_weekly is not None else bool(res.get("weekly_due", False))
             state.pop("active_reservation", None)
 
         daily_runs = state.get("daily_runs") if isinstance(state.get("daily_runs"), dict) else {}
@@ -563,6 +597,7 @@ def summarize_untriaged(
     decisions_file: Optional[Path] = None,
     max_enhancements_per_week: int = 3,
     recurrence_window_days: float = DEFAULT_HELD_EXPIRY_DAYS,
+    ignore_reservation_id: str = "",
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
     now = _utc_now(now_ts)
@@ -573,6 +608,8 @@ def summarize_untriaged(
     seen_obs_ids: Set[str] = set()
     triaged_ids: Set[str] = set()
     enhancements_last_7d = 0
+    reservations_by_id: Dict[str, Dict[str, Any]] = {}
+    reconciled_res_ids: Set[str] = set()
     malformed_lines = 0
     invalid_timestamp_rows = 0
 
@@ -590,10 +627,22 @@ def summarize_untriaged(
                 malformed_lines += 1
                 continue
 
-            if row.get("record_type") == "triage_mark":
+            rtype = row.get("record_type")
+            if rtype == "enhancement_reservation":
+                rid = str(row.get("reservation_id") or "").strip()
+                cnt = row.get("count")
+                exp = row.get("expires_at")
+                if rid and isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0 and isinstance(exp, (int, float)):
+                    reservations_by_id[rid] = {"count": cnt, "expires_at": float(exp)}
+                continue
+
+            if rtype == "triage_mark":
                 for oid in row.get("triaged_obs_ids") or []:
                     if isinstance(oid, str) and oid:
                         triaged_ids.add(oid)
+                res_id = str(row.get("reservation_id") or "").strip()
+                if res_id:
+                    reconciled_res_ids.add(res_id)
                 mark_ts = _parse_iso_ts(row.get("ts"))
                 if mark_ts is not None and mark_ts >= week_cutoff:
                     filed_enh = row.get("filed_enhancements") or []
@@ -615,6 +664,12 @@ def summarize_untriaged(
                 if row.get("category") == "enhancement" and row.get("filed_issue") and obs_ts >= week_cutoff:
                     enhancements_last_7d += 1
             observations.append(row)
+
+    enhancements_reserved_active = sum(
+        info["count"]
+        for rid, info in reservations_by_id.items()
+        if rid not in reconciled_res_ids and rid != ignore_reservation_id and info["expires_at"] > now
+    )
 
     # Count distinct run_id (or distinct commit_sha+date fallback) per root_cause_key within window!
     runs_by_key: Dict[str, Set[str]] = {}
@@ -642,13 +697,14 @@ def summarize_untriaged(
         untriaged.append(enriched)
 
     suppressed_mem, unparsed_mem = parse_decisions_memory(decisions_file)
-    remaining_enh = max(0, int(max_enhancements_per_week) - enhancements_last_7d)
+    remaining_enh = max(0, int(max_enhancements_per_week) - enhancements_last_7d - enhancements_reserved_active)
     return {
         "untriaged_count": len(untriaged),
         "expired_held_count": expired_held_count,
         "malformed_lines": malformed_lines,
         "invalid_timestamp_rows": invalid_timestamp_rows,
         "enhancements_filed_last_7d": enhancements_last_7d,
+        "enhancements_reserved_active": enhancements_reserved_active,
         "max_enhancements_per_week": int(max_enhancements_per_week),
         "enhancements_remaining_this_week": remaining_enh,
         "rejected_or_deferred_memory": suppressed_mem,
@@ -657,11 +713,52 @@ def summarize_untriaged(
     }
 
 
+def reserve_enhancements(
+    inbox_file: Path,
+    *,
+    count: int,
+    run_id: str = "",
+    max_enhancements_per_week: int = 3,
+    ttl_sec: float = 1800.0,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Reserve enhancement filing capacity BEFORE creating external GitHub issues."""
+    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+        raise ValueError("count must be an integer >= 1")
+    with file_lock(inbox_file):
+        now = _utc_now(now_ts)
+        cur = summarize_untriaged(
+            inbox_file, max_enhancements_per_week=max_enhancements_per_week, now_ts=now
+        )
+        rem = cur["enhancements_remaining_this_week"]
+        if count > rem:
+            raise ValueError(
+                f"Weekly enhancement cap exceeded on reserve: requested {count}, "
+                f"but only {rem} slot(s) remain this week (filed={cur['enhancements_filed_last_7d']}, "
+                f"reserved={cur['enhancements_reserved_active']}, limit={max_enhancements_per_week})."
+            )
+        inbox_file.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "record_type": "enhancement_reservation",
+            "reservation_id": re_env.make_run_id(),
+            "run_id": run_id,
+            "count": count,
+            "ts": _iso_utc(now),
+            "expires_at": now + float(ttl_sec),
+        }
+        with inbox_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return record
+
+
 def append_triage_mark(
     inbox_file: Path,
     *,
     triaged_obs_ids: List[str],
     filed_enhancements: Optional[List[str]] = None,
+    reservation_id: str = "",
     max_enhancements_per_week: int = 3,
     override_cap: bool = False,
     now_ts: Optional[float] = None,
@@ -671,7 +768,10 @@ def append_triage_mark(
     with file_lock(inbox_file):
         if enhs and not override_cap:
             cur = summarize_untriaged(
-                inbox_file, max_enhancements_per_week=max_enhancements_per_week, now_ts=now_ts
+                inbox_file,
+                max_enhancements_per_week=max_enhancements_per_week,
+                ignore_reservation_id=reservation_id,
+                now_ts=now_ts,
             )
             rem = cur["enhancements_remaining_this_week"]
             if len(enhs) > rem:
@@ -681,12 +781,14 @@ def append_triage_mark(
                 )
         now = _utc_now(now_ts)
         inbox_file.parent.mkdir(parents=True, exist_ok=True)
-        record = {
+        record: Dict[str, Any] = {
             "record_type": "triage_mark",
             "ts": _iso_utc(now),
             "triaged_obs_ids": [i for i in triaged_obs_ids if i],
             "filed_enhancements": enhs,
         }
+        if reservation_id:
+            record["reservation_id"] = reservation_id
         with inbox_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             fh.flush()
@@ -719,13 +821,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     _add_gate_args(p_acq)
     p_acq.add_argument("--ttl-sec", type=float, default=DEFAULT_RESERVATION_TTL_SEC)
 
-    p_fin = sub.add_parser("finalize-run", help="Release reservation and record completion atomically")
+    p_rel = sub.add_parser("release-reservation", help="Release an active reservation without mutating schedule state")
+    p_rel.add_argument("--state", type=Path, default=Path(".discovery/state/last_run.json"))
+    p_rel.add_argument("--run-id", required=True)
+
+    p_fin = sub.add_parser("finalize-run", help="Verify reservation ownership and record completion atomically")
     p_fin.add_argument("--state", type=Path, default=Path(".discovery/state/last_run.json"))
     p_fin.add_argument("--run-id", default="")
     p_fin.add_argument("--head-sha", default="")
     p_fin.add_argument("--mode", default="full")
     p_fin.add_argument("--outcome", choices=["completed", "failed"], default="completed")
     p_fin.add_argument("--mark-weekly", action="store_true")
+    p_fin.add_argument("--allow-unreserved", action="store_true", help="Explicit standalone finalize when no reservation exists")
 
     p_slot = sub.add_parser("next-slot", help="Pick next rotated Viewport x Theme slot")
     p_slot.add_argument("--state", type=Path, default=Path(".discovery/state/last_run.json"))
@@ -738,10 +845,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_unt.add_argument("--decisions", type=Path, default=Path(".discovery/decisions.md"))
     p_unt.add_argument("--max-enhancements-per-week", type=int, default=3)
 
+    p_res = sub.add_parser("reserve-enhancements", help="Reserve weekly enhancement slots under lock BEFORE gh issue create")
+    p_res.add_argument("--inbox", type=Path, default=Path(".discovery/state/observations.jsonl"))
+    p_res.add_argument("--count", type=int, required=True)
+    p_res.add_argument("--run-id", default="")
+    p_res.add_argument("--max-enhancements-per-week", type=int, default=3)
+    p_res.add_argument("--ttl-sec", type=float, default=1800.0)
+
     p_mark = sub.add_parser("mark-triaged", help="Transactionally enforce weekly cap & append triage_mark")
     p_mark.add_argument("--inbox", type=Path, default=Path(".discovery/state/observations.jsonl"))
     p_mark.add_argument("--ids", required=True)
     p_mark.add_argument("--filed-enhancements", default="")
+    p_mark.add_argument("--reservation-id", default="")
     p_mark.add_argument("--max-enhancements-per-week", type=int, default=3)
     p_mark.add_argument("--override-cap", action="store_true")
 
@@ -769,6 +884,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return code
 
+    if args.cmd == "release-reservation":
+        try:
+            res = release_reservation(args.state, run_id=args.run_id)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        except (StateCorruptError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+            return EXIT_FAIL_CLOSED
+
     if args.cmd == "finalize-run":
         try:
             state = finalize_run(
@@ -778,10 +902,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 mode=args.mode,
                 outcome=args.outcome,
                 mark_weekly=True if args.mark_weekly else None,
+                allow_unreserved=args.allow_unreserved,
             )
             print(json.dumps(state, ensure_ascii=False, indent=2))
             return 0
-        except StateCorruptError as exc:
+        except (StateCorruptError, ValueError) as exc:
             print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
             return EXIT_FAIL_CLOSED
 
@@ -803,6 +928,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
+    if args.cmd == "reserve-enhancements":
+        try:
+            rec = reserve_enhancements(
+                args.inbox,
+                count=args.count,
+                run_id=args.run_id,
+                max_enhancements_per_week=args.max_enhancements_per_week,
+                ttl_sec=args.ttl_sec,
+            )
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
+            return 1
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
+        return 0
+
     if args.cmd == "mark-triaged":
         ids = [i.strip() for i in args.ids.split(",") if i.strip()]
         enhs = [e.strip() for e in args.filed_enhancements.split(",") if e.strip()]
@@ -811,6 +951,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.inbox,
                 triaged_obs_ids=ids,
                 filed_enhancements=enhs,
+                reservation_id=args.reservation_id,
                 max_enhancements_per_week=args.max_enhancements_per_week,
                 override_cap=args.override_cap,
             )

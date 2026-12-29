@@ -37,7 +37,7 @@
 | Same `root_cause_key` or semantic duplicate of an existing open issue `#N` | **COMMENT** | Append concise evidence + `commit_sha` to `#N`; NEVER open a duplicate issue |
 | Flaky/transient runtime `P2`/`P3` bug with distinct-run `recurrence_count < 2` | **HOLD** | Omit from `mark-triaged` so it waits for a 2nd distinct run (auto-expires after 30 days) |
 | Deterministic `bug` (`P0`/`P1`, reproducible `P2`), verified `uiux`, or `hygiene`/NFR regression | **CREATE ISSUE** | Labels: `discovery:proposed` + `discovery:bug` / `discovery:uiux` / `discovery:perf` |
-| `enhancement` (product/workflow improvement) | **RANK & CAP** | Score `ICE = (Impact * Confidence) / Effort`. File at most `enhancements_remaining_this_week` (hard cap: **3/week**, enforced transactionally by `mark-triaged`). Labels: `discovery:proposed` + `discovery:enhancement`. |
+| `enhancement` (product/workflow improvement) | **RESERVE, RANK & CAP** | Score `ICE = (Impact * Confidence) / Effort`. Reserve capacity under lock via `gate_common.py reserve-enhancements --count <N>` **BEFORE** calling `gh issue create` (hard cap: **3/week**, enforced across concurrent judges), then reconcile with `--reservation-id` in `mark-triaged`. Labels: `discovery:proposed` + `discovery:enhancement`. |
 
 ---
 
@@ -45,12 +45,19 @@
 
 - Include `Root-cause key: <root_cause_key>`, `Run ID: <run_id>`, `Commit: <commit_sha>`, repro steps, evidence tile/log, proposed fix/scope, and footer: `*Status: discovery:proposed — Owner decision required (Approve / Defer / Reject + 1-line reason).*`
 - Write `<= 20`-line `.discovery/state/latest-digest.md` putting **Needs Your Decision** on top.
-- Record processed observations transactionally (enforces weekly enhancement cap under lock; omit `HOLD` IDs):
+- Before creating any enhancement issues externally, reserve capacity atomically under lock:
+  ```bash
+  python3 <SKILL_DIR>/scripts/gate_common.py reserve-enhancements \
+    --inbox .discovery/state/observations.jsonl \
+    --run-id <run_id> --count 1 --max-enhancements-per-week 3
+  ```
+- Record processed observations transactionally and reconcile the reservation (omit `HOLD` IDs):
   ```bash
   python3 <SKILL_DIR>/scripts/gate_common.py mark-triaged \
     --inbox .discovery/state/observations.jsonl \
     --ids "obs1,obs2" \
     --filed-enhancements "#144" \
+    --reservation-id <reservation_id> \
     --max-enhancements-per-week 3
   ```
 - If running outside `run_discovery.sh`, call `gate_common.py finalize-run --state .discovery/state/last_run.json --run-id <run_id> --head-sha <gate_head_sha> --outcome completed`.

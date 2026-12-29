@@ -5,16 +5,23 @@
 1. **Plan Disjoint Waves Up Front:** Group **2–7 tasks** cut from the same `main` SHA (`base_sha`) whose files, schemas, and wire types do **not** overlap. Overlapping tasks wait for the next wave.
 2. **Draft Until Batch Lands:** Code PRs stay in Draft during review (fast local tier only; no redundant full CI run per PR unless running solo).
 3. **Pin & Test the Exact Batch Tree:** Once every PR in the wave has a clean `APPROVE` verdict on its exact `HEAD` SHA:
-   - Record immutable batch manifest: `{ base_sha, pr_heads: [{pr, sha}, ...], batch_tree_sha }`.
+   - Record an immutable batch manifest (`batch-manifest.json`): `{ base_sha, batch_sha, batch_tree_sha, pr_heads: [{pr, sha}, ...] }`.
    - Freeze `main` while the batch runs.
-   - Run full CI **and** (when `qa-engine.json` is installed) the **`zero-touch-qa` merge profile on the combined batch SHA** to catch cross-PR integration regressions!
-4. **Green vs. Red Batch:**
-   - **Green:** Verify `origin/main == base_sha` and every PR still equals its recorded `pr_heads` SHA (if any PR moved mid-CI, **do not land** — rebuild batch!). Land in exact recorded order (or fast-forward `main` to the verified batch commit).
+   - Run full CI **and** (when `qa-engine.json` is installed) the **`zero-touch-qa` merge profile on the combined `batch_sha`** to catch cross-PR integration regressions!
+4. **Green vs. Red Batch (Exact-Tree Identity at Landing):**
+   - **Green (preferred atomic advance):** Conditionally advance `main` from exact `base_sha` to the verified `batch_sha` (e.g., compare-and-swap / `git push --force-with-lease=refs/heads/main:<base_sha> <batch_sha>:refs/heads/main`) so `origin/main` cannot move mid-landing.
+   - **Green (if landing PRs sequentially via GitHub):** Pass `--batch-manifest batch-manifest.json` to `qa_merge_gate.py`, merge every PR with exact `--match-head-commit <sha>` in recorded order, and verify `git rev-parse origin/main^{tree} == batch_tree_sha` after the final merge (if any PR head moved or the resulting tree differs from `batch_tree_sha`, **stop and rebuild/revert** — never ship an untested tree!).
    - **Red:** Pull ONLY the failing PR back to its Task Thread, rebuild the batch with the remaining clean PRs immediately, and re-run. Never retry or skip flakes.
 5. **Approval Carry-Over Rule (Clean `main` Sync):**
-   - After a wave lands, open branches merge `main` once.
-   - An existing `APPROVE` verdict **carries over without re-review** ONLY when ALL 3 hold: (a) clean conflict-free merge, (b) `git patch-id` of the PR's net diff vs `main` is **identical** before and after the merge, and (c) no newly landed `main` file overlaps the PR's touched files or invariants. Fresh CI (and QA gate if applicable) still runs on the new merged SHA (or in the next wave's batch).
-6. **What Runs Alone (Never Batched):** Docs-only PRs, helper-script PRs, and PRs touching CI workflows (`ci.yml`) or batch/gate scripts run solo with their own CI.
+   - After a wave lands, open branches merge `main` once (allowed by `qa_merge_gate.py` on non-protected feature branches).
+   - An existing `APPROVE` verdict **carries over without re-review** ONLY when ALL 5 hold:
+     1. Pre-sync branch `HEAD` equals the previously `approved_sha`.
+     2. The first parent (`HEAD^1`) of the synchronization merge commit equals `approved_sha` (proving zero unreviewed commits were added before syncing).
+     3. Clean conflict-free merge.
+     4. `git patch-id` of the PR's net diff vs `main` is **identical** before and after the merge.
+     5. No newly landed `main` file overlaps the PR's touched files or invariants.
+   - Fresh CI (and QA gate if applicable) still runs on the new merged SHA (or in the next wave's batch).
+6. **What Runs Alone (Never Batched):** Docs-only (`Low`) PRs, helper-script PRs, and PRs touching CI workflows (`ci.yml`) or batch/gate scripts run solo with their own CI. When a repo enables `qa_merge_gate.py` locally, `Low`-risk docs-only PRs either use a manifest-defined `docs` profile (with `--allow-profile docs` — never auto-skipping Sensitive control files like `AGENTS.md`/`CLAUDE.md`/`SKILL.md`) or land via protected-branch CI.
 7. **Once-Per-Wave Plan & Board Sync:** Update shared plan rows (`plans/roadmap.md`) and status boards once per wave in a single post-landing docs PR.
 
 ---

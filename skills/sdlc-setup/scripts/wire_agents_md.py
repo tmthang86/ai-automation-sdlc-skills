@@ -3,19 +3,17 @@
 wirer for `sdlc-setup` (Python 3.9+ stdlib, zero external dependencies).
 
 Hardening guarantees:
-  - Strictly validates managed markers: allows ONLY 0 markers or 1 well-ordered
-    START..END pair. Rejects orphan, duplicated, nested, or reversed markers
-    with exit code 2, exact line numbers, and zero file writes.
-  - Resolves all symlink targets via realpath, detects loops/dangling links,
-    refuses targets outside repo root (unless --allow-external-target), writes
-    directly to canonical target files (never replaces any symlink with a copy).
-  - Byte-for-byte idempotent: preserves surrounding text, CRLF vs LF line
-    endings, and POSIX file permissions; skips unchanged writes; `--remove` on
-    an unwired repo is a genuine no-op.
-  - Supports incremental `--add` and `--remove-framework` backed by `.sdlc/config.json`
-    so bootstrapping one framework never unwires existing ones.
-  - Keeps the managed block compact (< 1,800 bytes) with an explicit Role Guard,
-    risk-scaled QA note, and missing-skill install hint.
+  - Broad damaged-marker detection: rejects ANY malformed, nested, duplicate,
+    orphan, or reversed `SDLC-SKILLS` marker comment before mutating any file.
+  - Resolves ALL target paths (AGENTS.md, CLAUDE.md, .sdlc, .sdlc/config.json)
+    via realpath BEFORE any mutation; rejects symlink loops, dangling links,
+    target collisions, and external targets outside repo root (unless
+    --allow-external-target). Never replaces any symlink with a regular copy.
+  - Validates and prepares `.sdlc/config.json` in memory BEFORE writing any file
+    (corrupt JSON fails closed with exit 2 and zero partial writes!).
+  - Byte-for-byte idempotent: preserves CRLF/LF, POSIX file modes, surrounding
+    text, and existing project name; skips unchanged writes; `--remove` on an
+    unwired repo is a genuine no-op.
 """
 
 from __future__ import annotations
@@ -37,8 +35,12 @@ ALL_FRAMEWORKS: Tuple[str, ...] = (
     "virtual-customer-lab",
 )
 
+# Strict valid marker patterns
 START_RE = re.compile(r"<!--\s*SDLC-SKILLS:START(?:\s+frameworks=([a-z0-9,-]+))?\s*-->")
 END_RE = re.compile(r"<!--\s*SDLC-SKILLS:END\s*-->")
+# Broad detector catching malformed/partial/damaged SDLC-SKILLS marker fragments anywhere in the file!
+ANY_MARKER_RE = re.compile(r"<!--\s*SDLC-SKILLS\b[^\n]*", re.IGNORECASE)
+
 MAX_MANAGED_BLOCK_BYTES = 1800
 MAX_RECOMMENDED_BYTES = 16000
 MAX_RECOMMENDED_LINES = 200
@@ -52,7 +54,7 @@ FRAMEWORK_ROWS: Dict[str, Tuple[str, str, str]] = {
 
 
 class WireError(RuntimeError):
-    """Fail-closed wiring error (exit code 2, no files modified)."""
+    """Fail-closed wiring error (exit code 2, zero files modified)."""
 
 
 def parse_frameworks(raw: str) -> List[str]:
@@ -75,18 +77,22 @@ def _line_number_at(text: str, pos: int) -> int:
 
 
 def inspect_markers(text: str, label: str = "file") -> Tuple[Optional[re.Match[str]], Optional[re.Match[str]]]:
-    """Require 0 markers or exactly 1 well-ordered START..END pair; fail closed otherwise."""
+    """Require 0 marker-like fragments OR exactly 1 well-ordered valid START..END pair; fail closed otherwise."""
+    any_hits = list(ANY_MARKER_RE.finditer(text))
     starts = list(START_RE.finditer(text))
     ends = list(END_RE.finditer(text))
-    if not starts and not ends:
+
+    if not any_hits:
         return None, None
-    if len(starts) != 1 or len(ends) != 1:
-        s_lines = [_line_number_at(text, m.start()) for m in starts]
-        e_lines = [_line_number_at(text, m.start()) for m in ends]
+
+    if len(any_hits) != 2 or len(starts) != 1 or len(ends) != 1:
+        hit_lines = [_line_number_at(text, m.start()) for m in any_hits]
         raise WireError(
-            f"Damaged SDLC-SKILLS markers in {label}: found {len(starts)} START (lines {s_lines}) "
-            f"and {len(ends)} END (lines {e_lines}). Fix markers manually before re-running."
+            f"Damaged or unexpected SDLC-SKILLS markers in {label}: found {len(any_hits)} marker fragment(s) "
+            f"on line(s) {hit_lines} ({len(starts)} valid START, {len(ends)} valid END). "
+            f"Fix markers manually before re-running."
         )
+
     s_m, e_m = starts[0], ends[0]
     if e_m.start() < s_m.end():
         raise WireError(
@@ -133,7 +139,6 @@ def render_managed_block(frameworks: List[str], *, project_name: str = "") -> st
 
 
 def splice_managed_block(existing_text: str, block: str, *, remove: bool = False, label: str = "file") -> str:
-    """Byte-idempotent splice preserving original CRLF vs LF and surrounding whitespace."""
     eol = "\r\n" if "\r\n" in existing_text else "\n"
     norm = existing_text.replace("\r\n", "\n")
     s_m, e_m = inspect_markers(norm, label=label)
@@ -142,7 +147,6 @@ def splice_managed_block(existing_text: str, block: str, *, remove: bool = False
         before = norm[: s_m.start()]
         after = norm[e_m.end() :]
         if remove:
-            # Remove block cleanly along with at most one separator blank line around it.
             b_clean = before.rstrip("\n")
             a_clean = after.lstrip("\n")
             if b_clean and a_clean:
@@ -207,39 +211,59 @@ def _resolve_target_safe(path: Path, repo_real: Path, *, allow_external: bool) -
     return real
 
 
-def _read_existing_frameworks(repo: Path, candidate_files: List[Path]) -> List[str]:
-    cfg_path = repo / ".sdlc" / "config.json"
-    if cfg_path.is_file():
-        try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(cfg, dict) and isinstance(cfg.get("enabled"), list):
-                return [fw for fw in ALL_FRAMEWORKS if fw in cfg["enabled"]]
-        except Exception as exc:
-            raise WireError(f"Corrupt .sdlc/config.json: {exc}") from exc
+def _resolve_and_load_config(
+    repo_real: Path, *, allow_external: bool
+) -> Tuple[Path, Optional[Dict[str, Any]]]:
+    """Validate `.sdlc` and `.sdlc/config.json` path containment and JSON BEFORE any disk writes."""
+    sdlc_dir = repo_real / ".sdlc"
+    if sdlc_dir.is_symlink() or sdlc_dir.exists():
+        real_dir = _resolve_target_safe(sdlc_dir, repo_real, allow_external=allow_external)
+        if not real_dir.is_dir():
+            raise WireError(f".sdlc path is not a directory: {real_dir}")
+    else:
+        real_dir = sdlc_dir
 
+    cfg_link = real_dir / "config.json"
+    if cfg_link.is_symlink() or cfg_link.exists():
+        real_cfg = _resolve_target_safe(cfg_link, repo_real, allow_external=allow_external)
+        if not real_cfg.is_file():
+            raise WireError(f".sdlc/config.json is not a regular file: {real_cfg}")
+        try:
+            parsed = json.loads(real_cfg.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise WireError(f"Corrupt .sdlc/config.json ({real_cfg}): {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise WireError(f".sdlc/config.json must contain a JSON object: {real_cfg}")
+        return real_cfg, parsed
+
+    return cfg_link, None
+
+
+def _read_existing_frameworks(existing_cfg: Optional[Dict[str, Any]], candidate_files: List[Path]) -> List[str]:
+    if existing_cfg is not None and isinstance(existing_cfg.get("enabled"), list):
+        return [fw for fw in ALL_FRAMEWORKS if fw in existing_cfg["enabled"]]
     for f in candidate_files:
         if f.is_file():
-            txt = f.read_text(encoding="utf-8").replace("\r\n", "\n")
+            txt = f.read_bytes().decode("utf-8").replace("\r\n", "\n")
             s_m, _ = inspect_markers(txt, label=f.name)
             if s_m and s_m.group(1):
                 return parse_frameworks(s_m.group(1))
     return []
 
 
-def _write_sdlc_config(repo: Path, frameworks: List[str], *, project_name: str, dry_run: bool) -> Dict[str, Any]:
-    cfg_path = repo / ".sdlc" / "config.json"
-    existing: Dict[str, Any] = {}
-    if cfg_path.is_file():
-        existing = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(existing, dict):
-            raise WireError(".sdlc/config.json must be a JSON object")
-
-    new_cfg = dict(existing)
+def _prepare_config_json(
+    existing_cfg: Optional[Dict[str, Any]],
+    frameworks: List[str],
+    *,
+    project_name: str,
+    repo_name: str,
+) -> Dict[str, Any]:
+    new_cfg = dict(existing_cfg or {})
     new_cfg["version"] = 1
     if project_name:
         new_cfg["project"] = project_name
     elif "project" not in new_cfg:
-        new_cfg["project"] = repo.name
+        new_cfg["project"] = repo_name
     new_cfg["enabled"] = frameworks
     configs: Dict[str, str] = {}
     if "zero-touch-qa" in frameworks:
@@ -249,9 +273,6 @@ def _write_sdlc_config(repo: Path, frameworks: List[str], *, project_name: str, 
     if "virtual-customer-lab" in frameworks:
         configs["customer_lab_dir"] = ".customer-lab"
     new_cfg["configs"] = configs
-
-    if not dry_run:
-        _atomic_write_text_preserving_meta(cfg_path, json.dumps(new_cfg, ensure_ascii=False, indent=2) + "\n")
     return new_cfg
 
 
@@ -274,13 +295,17 @@ def wire_repo(
     agents_present = agents_md.exists() or agents_md.is_symlink()
     claude_present = claude_md.exists() or claude_md.is_symlink()
 
-    # Stage 1: Classify and safely resolve canonical targets BEFORE any mutation.
+    # Stage 1: Validate ALL instruction AND config targets upfront (zero disk mutation on error!).
+    real_cfg_path, existing_cfg = _resolve_and_load_config(repo_real, allow_external=allow_external_target)
+
     canonical_targets: List[Path] = []
     seen_real: set[Path] = set()
     pending_symlink: Optional[Tuple[Path, str]] = None
 
     def _add_target(p: Path) -> None:
         real = _resolve_target_safe(p, repo_real, allow_external=allow_external_target)
+        if real == real_cfg_path:
+            raise WireError(f"Target collision: {p} resolves to config file {real_cfg_path}")
         if real not in seen_real:
             seen_real.add(real)
             canonical_targets.append(real)
@@ -297,26 +322,28 @@ def wire_repo(
         if create_symlink and not remove_all:
             pending_symlink = (claude_md, "AGENTS.md")
     else:
-        if remove_all:
-            # Genuine no-op on an unwired repo!
+        if remove_all and existing_cfg is None:
             return {
                 "repo": str(repo_real),
                 "action": "remove",
                 "frameworks": [],
+                "managed_block_bytes": 0,
                 "dry_run": dry_run,
                 "symlink_action": "unchanged",
                 "updated_files": [],
                 "warnings": [],
             }
-        canonical_targets.append(agents_md)
-        if create_symlink:
-            pending_symlink = (claude_md, "AGENTS.md")
+        if not remove_all:
+            canonical_targets.append(agents_md)
+            if create_symlink:
+                pending_symlink = (claude_md, "AGENTS.md")
 
-    # Stage 2: Compute final framework list (supporting --frameworks, --add, --remove-framework).
+    # Stage 2: Resolve final framework list and preserved project name.
+    effective_project = project_name or (str(existing_cfg.get("project") or "") if existing_cfg else "")
     if remove_all:
         final_fws: List[str] = []
     elif add_frameworks or remove_frameworks:
-        current = _read_existing_frameworks(repo_real, canonical_targets)
+        current = _read_existing_frameworks(existing_cfg, canonical_targets)
         merged = set(current)
         if add_frameworks:
             merged.update(add_frameworks)
@@ -330,8 +357,8 @@ def wire_repo(
         if not final_fws:
             raise WireError("No frameworks specified")
 
-    # Stage 3: Compute and validate ALL new file contents in memory before touching disk!
-    block = "" if remove_all else render_managed_block(final_fws, project_name=project_name)
+    # Stage 3: Compute and validate ALL outputs in memory BEFORE touching disk!
+    block = "" if remove_all else render_managed_block(final_fws, project_name=effective_project)
     planned_writes: List[Tuple[Path, str, str]] = []
     for tgt in canonical_targets:
         old_text = tgt.read_bytes().decode("utf-8") if tgt.exists() else ""
@@ -340,7 +367,12 @@ def wire_repo(
         new_text = splice_managed_block(old_text, block, remove=remove_all, label=tgt.name)
         planned_writes.append((tgt, old_text, new_text))
 
-    # Stage 4: Commit writes atomically, then create partner symlink ONLY after writes succeed.
+    cfg_text_new: Optional[str] = None
+    if not remove_all or existing_cfg is not None:
+        cfg_obj = _prepare_config_json(existing_cfg, final_fws, project_name=effective_project, repo_name=repo_real.name)
+        cfg_text_new = json.dumps(cfg_obj, ensure_ascii=False, indent=2) + "\n"
+
+    # Stage 4: Commit validated writes atomically; create partner symlink last.
     updated_files: List[Dict[str, Any]] = []
     warnings: List[str] = []
     if (repo_real / "AGENTS.override.md").exists():
@@ -356,9 +388,12 @@ def wire_repo(
             warnings.append(
                 f"{tgt.name} is {byte_len} bytes / {line_cnt} lines (recommended <= {MAX_RECOMMENDED_BYTES}B / {MAX_RECOMMENDED_LINES} lines)."
             )
-        updated_files.append(
-            {"path": str(tgt), "changed": changed, "bytes": byte_len, "lines": line_cnt}
-        )
+        updated_files.append({"path": str(tgt), "changed": changed, "bytes": byte_len, "lines": line_cnt})
+
+    if cfg_text_new is not None and not dry_run:
+        old_cfg_txt = real_cfg_path.read_text(encoding="utf-8") if real_cfg_path.exists() else ""
+        if old_cfg_txt != cfg_text_new:
+            _atomic_write_text_preserving_meta(real_cfg_path, cfg_text_new)
 
     symlink_action = "unchanged"
     if pending_symlink is not None and not remove_all:
@@ -366,13 +401,6 @@ def wire_repo(
         symlink_action = f"create {link_path.name} -> {link_target}"
         if not dry_run and not (link_path.exists() or link_path.is_symlink()):
             link_path.symlink_to(link_target)
-
-    # Update .sdlc/config.json when wiring (preserve on --remove only if already present -> set enabled=[])
-    cfg_path = repo_real / ".sdlc" / "config.json"
-    if not remove_all:
-        _write_sdlc_config(repo_real, final_fws, project_name=project_name, dry_run=dry_run)
-    elif cfg_path.is_file() and not dry_run:
-        _write_sdlc_config(repo_real, [], project_name=project_name, dry_run=dry_run)
 
     return {
         "repo": str(repo_real),

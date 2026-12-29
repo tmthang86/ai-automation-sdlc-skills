@@ -22,6 +22,7 @@ import fnmatch
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -73,8 +74,16 @@ DEFAULT_DENY_PHRASES_EN: Tuple[str, ...] = (
 DEFAULT_DENY_PHRASES_VI: Tuple[str, ...] = (
     "xóa",
     "xoá",
+    "gỡ bỏ",
+    "gỡ cài đặt",
+    "xóa vĩnh viễn",
+    "xoá vĩnh viễn",
     "huỷ",
     "hủy",
+    "hủy gói",
+    "huỷ gói",
+    "hủy đăng ký",
+    "huỷ đăng ký",
     "thanh toán",
     "đặt hàng",
     "mua ngay",
@@ -106,11 +115,11 @@ DEFAULT_DENY_URL_PATTERNS: Tuple[str, ...] = (
 
 
 def _norm_text(raw: Any) -> str:
-    return " ".join(str(raw or "").split()).casefold()
+    return unicodedata.normalize("NFC", " ".join(str(raw or "").split())).casefold()
 
 
 def _matches_phrase(norm_label: str, phrase: str) -> bool:
-    p = phrase.strip().casefold()
+    p = unicodedata.normalize("NFC", phrase.strip()).casefold()
     if not p:
         return False
     # For ASCII single/multi-word tokens, use word boundaries so "display" doesn't match "pay".
@@ -210,6 +219,11 @@ def evaluate_request(method: str, url: str, config: Dict[str, Any]) -> Tuple[boo
 
 def evaluate_action(step: Any, config: Dict[str, Any]) -> Tuple[bool, str]:
     """Validate a single Explorer action step in code before execution."""
+    env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
+    mode = str(env_cfg.get("mode") or "").strip().lower()
+    if mode not in ALLOWED_ENV_MODES:
+        return False, f"environment.mode={mode!r} is forbidden (must be one of {sorted(ALLOWED_ENV_MODES)})"
+
     if not isinstance(step, dict):
         return False, "Action step must be a JSON object"
     op = str(step.get("op") or "").strip()
@@ -243,9 +257,16 @@ def validate_plan(plan: Any, config: Dict[str, Any]) -> Tuple[bool, Dict[str, An
     if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
         return False, {"allowed": False, "errors": ["Plan must be an object containing a 'steps' array"]}
 
+    errors: List[str] = []
+    # Always validate environment mode + base_url origin upfront so click-only plans cannot bypass production guard!
+    env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
+    base_url = str(env_cfg.get("base_url") or "").strip()
+    ok_env, env_reason = check_origin(base_url, config)
+    if not ok_env:
+        errors.append(f"environment: {env_reason}")
+
     max_steps = int(((config.get("budgets") or {}).get("max_steps_per_plan")) or 25)
     steps = plan["steps"]
-    errors: List[str] = []
     if len(steps) > max_steps:
         errors.append(f"Plan has {len(steps)} steps, exceeding budgets.max_steps_per_plan={max_steps}")
 
@@ -265,17 +286,22 @@ def validate_plan(plan: Any, config: Dict[str, Any]) -> Tuple[bool, Dict[str, An
 
 
 def export_js_policy(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Export JS-safe policy config (no `(?i)` inline groups) for Node/Playwright runners."""
+    """Export JS-safe policy config (no `(?i)` inline groups; NFC-normalized) for Node/Playwright runners."""
     deny_cfg = config.get("deny_list") if isinstance(config.get("deny_list"), dict) else {}
     env_cfg = config.get("environment") if isinstance(config.get("environment"), dict) else {}
+    raw_phrases = (
+        list(DEFAULT_DENY_PHRASES_EN)
+        + list(DEFAULT_DENY_PHRASES_VI)
+        + list(deny_cfg.get("extra_phrases") or [])
+    )
     return {
+        "unicode_normalization": "NFC",
         "allowed_modes": sorted(ALLOWED_ENV_MODES),
         "mode": env_cfg.get("mode"),
+        "base_url": env_cfg.get("base_url"),
         "allowed_hosts": env_cfg.get("allowed_hosts") or [],
         "safe_ops": sorted(SAFE_OPS),
-        "deny_phrases": list(DEFAULT_DENY_PHRASES_EN)
-        + list(DEFAULT_DENY_PHRASES_VI)
-        + list(deny_cfg.get("extra_phrases") or []),
+        "deny_phrases": [unicodedata.normalize("NFC", str(p)) for p in raw_phrases if str(p).strip()],
         "deny_url_patterns": list(DEFAULT_DENY_URL_PATTERNS) + list(deny_cfg.get("url_patterns") or []),
         "allowed_test_ids": list(deny_cfg.get("allowed_test_ids") or []),
         "allowed_mutation_paths": list(deny_cfg.get("allowed_mutation_paths") or []),

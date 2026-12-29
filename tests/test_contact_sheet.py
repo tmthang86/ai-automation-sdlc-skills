@@ -147,6 +147,21 @@ class ContactSheetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cs.decode_png_rgb(p_no_iend)
 
+            # Over-length zlib stream (extra trailing scanline in 1x1 PNG) MUST fail closed (R2-F15)
+            ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+            extra_raw = b"\x00\x11\x22\x33\x00\x44\x55\x66"  # 2 scanlines for height=1!
+            def _mk_chunk(ctype: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+            p_extra = root / "extra_scanline.png"
+            p_extra.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _mk_chunk(b"IHDR", ihdr_1x1)
+                + _mk_chunk(b"IDAT", zlib.compress(extra_raw))
+                + _mk_chunk(b"IEND", b"")
+            )
+            with self.assertRaises(ValueError):
+                cs.decode_png_rgb(p_extra, allow_pillow=False)
+
     def test_thin_red_banner_is_never_dropped_and_invalid_dims_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -39,13 +39,18 @@ Prefer `argv` array commands (`["pytest", "-q"]`) over `shell: true` strings. Al
 Add `l2_fuzzer`, `nfr_gate`, and `l3_live_e2e` as the repo matures, and expand `profiles.merge.layers` accordingly.
 
 ## Step 3 — Incremental Wiring & Verification
-1. Add `dist/qa-reports/` to `.gitignore`.
-2. Wire incrementally without clobbering other enabled frameworks:
+1. Add BOTH `dist/qa-reports/` and your screenshot output dir (e.g., `artifacts/e2e/`) to `.gitignore` so test screenshots never dirty the working tree. Prefer writing screenshots directly to `$QA_SCREENSHOT_DIR` (`$QA_RUN_DIR/screenshots`, set automatically by `qa_runner.py`); PNGs harvested from `screenshot_globs` must be fresher than run start (`mtime >= run_start`).
+2. Wire incrementally without clobbering other enabled frameworks (point to the installed `sdlc-setup` skill directory, e.g., `~/.agents/skills/sdlc-setup` or `~/.claude/skills/sdlc-setup`):
    ```bash
-   python3 ../sdlc-setup/scripts/wire_agents_md.py --repo . --add zero-touch-qa
+   python3 ~/.agents/skills/sdlc-setup/scripts/wire_agents_md.py --repo . --add zero-touch-qa
    ```
 3. Run strict validation (0 tokens):
    ```bash
-   python3 <SKILL_DIR>/scripts/qa_runner.py --manifest qa-engine.json --profile starter --validate-only
+   python3 ~/.agents/skills/zero-touch-qa/scripts/qa_runner.py --manifest qa-engine.json --profile starter --validate-only
    ```
-4. Run `--profile starter` once and confirm `qa_merge_gate.py --report dist/qa-reports/latest-starter-summary.json --allow-fast --allow-dirty` exits `0`.
+4. Run `--profile starter` once and confirm the starter gate exits `0`:
+   ```bash
+   python3 ~/.agents/skills/zero-touch-qa/scripts/qa_merge_gate.py \
+     --report dist/qa-reports/latest-starter-summary.json \
+     --allow-profile starter --allow-fast --allow-dirty
+   ```

@@ -4,14 +4,13 @@ set -euo pipefail
 # Ownership-safe cross-machine installer for `tmthang86/ai-automation-sdlc-skills`.
 #
 # Safety guarantees:
-#   - Validates ALL arguments, skill names, targets, and source files BEFORE
-#     cloning or touching any destination directory.
-#   - Tracks ownership (`.ai-automation-sdlc-skills-owner` for --copy; symlink
-#     target inside repo for --symlink) and REFUSES to overwrite or delete
-#     foreign/custom skill directories unless `--force` is explicitly passed.
-#   - Refuses installing/removing if resolved destination equals source path.
-#   - Stages `--copy` installs into a temp directory and verifies `SKILL.md`
-#     before replacing the live destination.
+#   - Validates ALL flags, skill names, targets, source files, and strict
+#     ownership BEFORE cloning or modifying any destination.
+#   - Symlink ownership requires exact canonical match to `${SKILLS_ROOT}/${s}`.
+#   - Directory ownership requires exact marker content (`owner=ai-automation-sdlc-skills`
+#     and `skill=${s}`) inside `.ai-automation-sdlc-skills-owner`.
+#   - Refuses replacing/removing foreign directories unless `--force` is passed.
+#   - Staged, backup-recoverable replacement for `--copy` mode.
 
 ALL_SKILLS="sdlc-setup,lean-sdlc,zero-touch-qa,product-discovery-loop,virtual-customer-lab"
 OWNER_MARKER=".ai-automation-sdlc-skills-owner"
@@ -29,7 +28,7 @@ Usage: $(basename "$0") [options]
 
 Options:
   --symlink               Install via symlink (default; tracks git pull updates automatically)
-  --copy                  Copy skill directories (staged & verified before swap)
+  --copy                  Copy skill directories (staged & recoverable swap)
   --only LIST             Comma-separated subset of skills
                           Available: ${ALL_SKILLS}
   --targets LIST          Comma-separated targets: agents,claude,codex,gemini (default: agents,claude)
@@ -133,6 +132,8 @@ if [ "$ACTION" = "install" ] && { [ -z "$SKILLS_ROOT" ] || [ ! -f "${SKILLS_ROOT
     fi
   fi
   SKILLS_ROOT="${CLONE_DIR}/skills"
+elif [ "$ACTION" = "uninstall" ] && [ -z "$SKILLS_ROOT" ]; then
+  SKILLS_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/ai-automation-sdlc-skills/skills"
 fi
 
 # 3. Verify every selected source skill exists (when not remote dry-run).
@@ -148,20 +149,24 @@ fi
 is_owned_dest() {
   local dest="$1"
   local expected_src="$2"
+  local skill_name="$3"
+
   if [ -L "$dest" ]; then
-    local link_target
-    link_target="$(readlink "$dest" 2>/dev/null || true)"
-    if [ -n "$expected_src" ] && [ "$(resolve_realpath "$dest")" = "$(resolve_realpath "$expected_src")" ]; then
-      return 0
-    fi
-    case "$link_target" in
-      *"/ai-automation-sdlc-skills/skills/"*) return 0 ;;
-    esac
-    return 1
+    [ -n "$expected_src" ] && [ -e "$expected_src" ] || return 1
+    [ -e "$dest" ] || return 1
+    [ "$(resolve_realpath "$dest")" = "$(resolve_realpath "$expected_src")" ]
+    return $?
   fi
+
   if [ -d "$dest" ] && [ -f "${dest}/${OWNER_MARKER}" ]; then
-    return 0
+    local expected_content
+    expected_content="$(printf 'owner=ai-automation-sdlc-skills\nskill=%s' "$skill_name")"
+    local actual_content
+    actual_content="$(cat "${dest}/${OWNER_MARKER}" 2>/dev/null || true)"
+    [ "$actual_content" = "$expected_content" ]
+    return $?
   fi
+
   return 1
 }
 
@@ -180,9 +185,9 @@ for t in "${TARGET_LIST[@]}"; do
     fi
 
     if [ -L "$DEST" ] || [ -e "$DEST" ]; then
-      if ! is_owned_dest "$DEST" "$SRC"; then
+      if ! is_owned_dest "$DEST" "$SRC" "$s"; then
         if [ "$FORCE" -ne 1 ]; then
-          echo "Error: destination already exists and is not owned by ai-automation-sdlc-skills: ${DEST}" >&2
+          echo "Error: destination already exists and is not verified owned by ai-automation-sdlc-skills (${s}): ${DEST}" >&2
           echo "Re-run with --force to replace/remove it." >&2
           exit 1
         fi
@@ -199,7 +204,7 @@ run_cmd() {
   fi
 }
 
-# 5. Execute validated plan.
+# 5. Execute validated plan with recoverable swap for --copy.
 for t in "${TARGET_LIST[@]}"; do
   BASE="$(target_base_for "$t")"
   for s in "${SKILLS[@]}"; do
@@ -225,15 +230,25 @@ for t in "${TARGET_LIST[@]}"; do
       echo "Linked [${t}/${s}]: ${DEST} -> ${SRC}"
     else
       STAGE="${BASE}/.${s}.stage.$$"
+      BACKUP="${BASE}/.${s}.bak.$$"
       if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[dry-run] stage copy ${SRC} -> ${STAGE}, verify SKILL.md, swap -> ${DEST}"
+        echo "[dry-run] stage copy ${SRC} -> ${STAGE}, verify SKILL.md, recoverable swap -> ${DEST}"
       else
-        rm -rf "$STAGE"
+        rm -rf "$STAGE" "$BACKUP"
         cp -R "$SRC" "$STAGE"
         [ -f "${STAGE}/SKILL.md" ] || { rm -rf "$STAGE"; echo "Error: staged copy missing SKILL.md" >&2; exit 1; }
         printf 'owner=ai-automation-sdlc-skills\nskill=%s\n' "$s" > "${STAGE}/${OWNER_MARKER}"
-        rm -rf "$DEST"
-        mv "$STAGE" "$DEST"
+        if [ -L "$DEST" ] || [ -e "$DEST" ]; then
+          mv "$DEST" "$BACKUP"
+        fi
+        if mv "$STAGE" "$DEST"; then
+          rm -rf "$BACKUP"
+        else
+          [ -e "$BACKUP" ] && mv "$BACKUP" "$DEST" || true
+          rm -rf "$STAGE"
+          echo "Error: failed to swap staged skill into ${DEST}" >&2
+          exit 1
+        fi
       fi
       echo "Copied [${t}/${s}]: ${DEST}"
     fi

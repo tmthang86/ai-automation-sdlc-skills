@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Zero-Touch QA Engine Project Manifest (v2.1)",
+  "title": "Zero-Touch QA Engine Project Manifest (v2.2)",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "project", "platform", "layers"],
@@ -78,6 +78,7 @@
             "minItems": 1,
             "items": { "type": "string", "minLength": 1 }
           },
+          "optional": { "type": "boolean", "default": false },
           "focus_checks": {
             "type": "array",
             "items": { "type": "string" }

@@ -12,7 +12,7 @@ When multiple frameworks from `ai-automation-sdlc-skills` are enabled in one rep
 | `qa-engine.json` | `zero-touch-qa` bootstrap | `zero-touch-qa`, `lean-sdlc`, `product-discovery-loop` | Trusted executable QA manifest with named profiles (`starter/fast/merge/release`) |
 | `.discovery/PRODUCT_CONTEXT.md` & `decisions.md` | `product-discovery-loop` or `virtual-customer-lab` | Both Discovery & Customer Lab | Single North Star, pricing/positioning, Non-Goals, and Owner Taste Memory |
 | GitHub Labels (`discovery:proposed`, `discovery:bug`, `discovery:uiux`, `discovery:perf`, `discovery:enhancement`, `discovery:approved`, `discovery:deferred`, `discovery:rejected`) | Created once during bootstrap | `product-discovery-loop`, `virtual-customer-lab`, `lean-sdlc` | Clean boundary between read-only proposals and owner-approved code work |
-| Unified Run Envelope (`run_envelope.py`) | `qa_runner.py`, `gate_common.py`, `customer_lab_gate.py` | Merge/launch gates | Common `run_id`, `commit_sha`, `tree_clean_start/end`, `artifact_sha256`, `status` |
+| Provenance & Run Identity Fields | `qa_runner.py` (full `run_envelope.py`), `gate_common.py` (`make_run_id`/`atomic_write_json` + `head_sha`), `customer_lab_gate.py` (manifest/report schema) | Merge/launch/triage gates | Consistent provenance identifiers across frameworks: `run_id`, `commit_sha`/`head_sha` (QA & Discovery), `tree_clean_start/end` (QA), `artifact_sha256` (Customer Lab), and `status` |
 
 ## 2. Recommended Combinations by Project Stage
 

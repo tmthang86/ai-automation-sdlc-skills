@@ -117,6 +117,21 @@ class SuiteIntegrityTests(unittest.TestCase):
             self.assertNotEqual(r_un_for.returncode, 0)
             self.assertTrue((foreign / "CUSTOM.md").is_file())
 
+            # 3b. Forged empty/mismatched ownership marker & foreign symlink containing repo name substring MUST be refused (R2-F07)!
+            (foreign / ".ai-automation-sdlc-skills-owner").write_text("owner=other\nskill=lean-sdlc\n", encoding="utf-8")
+            r_forged = subprocess.run(["bash", str(INSTALL_SH), "--uninstall", "--only", "lean-sdlc"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_forged.returncode, 0)
+            self.assertTrue((foreign / "CUSTOM.md").is_file())
+
+            decoy_root = fake_home / "fake-ai-automation-sdlc-skills" / "skills" / "zero-touch-qa"
+            decoy_root.mkdir(parents=True)
+            (decoy_root / "DECOY.md").write_text("do not delete", encoding="utf-8")
+            (fake_home / ".agents" / "skills" / "zero-touch-qa").symlink_to(decoy_root)
+            r_decoy = subprocess.run(["bash", str(INSTALL_SH), "--uninstall", "--only", "zero-touch-qa"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(r_decoy.returncode, 0)
+            self.assertTrue((fake_home / ".agents" / "skills" / "zero-touch-qa").is_symlink())
+            (fake_home / ".agents" / "skills" / "zero-touch-qa").unlink()
+
             # 4. With --force, install succeeds across all 5 skills
             subprocess.run(["bash", str(INSTALL_SH), "--force"], env=env, check=True, capture_output=True)
             for name in EXPECTED_SKILLS:

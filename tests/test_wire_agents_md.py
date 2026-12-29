@@ -60,9 +60,13 @@ class WireAgentsMdTests(unittest.TestCase):
             self.assertEqual(agents.read_bytes(), snap1)
             self.assertFalse(res_idem["updated_files"][0]["changed"])
 
-            # Removing one framework preserves the other
+            # Removing one framework preserves the other and existing project name
+            wam.wire_repo(repo, frameworks=["lean-sdlc"], project_name="MyCoolProj")
+            wam.wire_repo(repo, add_frameworks=["product-discovery-loop"])
+            self.assertIn(b"MyCoolProj", agents.read_bytes())
             wam.wire_repo(repo, remove_frameworks=["product-discovery-loop"])
             self.assertIn(b"frameworks=lean-sdlc ", agents.read_bytes().replace(b"-->", b" -->"))
+            self.assertIn(b"MyCoolProj", agents.read_bytes())
             self.assertNotIn(b"product-discovery-loop", agents.read_bytes())
 
     def test_damaged_markers_fail_closed_without_deleting_user_rules(self) -> None:
@@ -73,6 +77,16 @@ class WireAgentsMdTests(unittest.TestCase):
                 "<!-- SDLC-SKILLS:START frameworks=lean-sdlc -->\n# USER RULE: never touch prod\n",
                 "<!-- SDLC-SKILLS:END -->\n# USER RULE\n<!-- SDLC-SKILLS:START -->\n",
                 "<!-- SDLC-SKILLS:START -->\n<!-- SDLC-SKILLS:START -->\n<!-- SDLC-SKILLS:END -->\n",
+                # R2-F05: valid outer START/END surrounding damaged inner END + user rules + damaged inner START
+                (
+                    "<!-- SDLC-SKILLS:START frameworks=lean-sdlc -->\n"
+                    "old block\n"
+                    "<!-- SDLC-SKILLS:END damaged\n"
+                    "KEEP ME: critical user rules\n"
+                    "<!-- SDLC-SKILLS:START broken\n"
+                    "old block 2\n"
+                    "<!-- SDLC-SKILLS:END -->\n"
+                ),
             ]
             for raw in cases:
                 agents.write_text(raw, encoding="utf-8")
@@ -80,6 +94,39 @@ class WireAgentsMdTests(unittest.TestCase):
                     wam.wire_repo(repo, frameworks=["lean-sdlc"])
                 # File MUST remain byte-identical!
                 self.assertEqual(agents.read_text(encoding="utf-8"), raw)
+
+    def test_corrupt_or_escaping_sdlc_config_fails_before_any_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:
+            # 1. Corrupt .sdlc/config.json MUST raise WireError BEFORE creating AGENTS.md or CLAUDE.md (F10)
+            repo1 = Path(td) / "repo1"
+            (repo1 / ".sdlc").mkdir(parents=True)
+            (repo1 / ".sdlc" / "config.json").write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(wam.WireError):
+                wam.wire_repo(repo1, frameworks=["lean-sdlc"])
+            self.assertFalse((repo1 / "AGENTS.md").exists())
+            self.assertFalse((repo1 / "CLAUDE.md").exists())
+
+            # 2. Symlinked .sdlc escaping repository MUST fail closed with zero writes (R2-F06)
+            ext_dir = Path(outside_td) / "ext-sdlc"
+            ext_dir.mkdir()
+            repo2 = Path(td) / "repo2"
+            repo2.mkdir()
+            (repo2 / ".sdlc").symlink_to(ext_dir)
+            with self.assertRaises(wam.WireError):
+                wam.wire_repo(repo2, frameworks=["lean-sdlc"])
+            self.assertFalse((repo2 / "AGENTS.md").exists())
+            self.assertFalse((ext_dir / "config.json").exists())
+
+            # 3. Symlinked .sdlc/config.json escaping repository MUST fail closed (R2-F06)
+            ext_cfg = Path(outside_td) / "secret.json"
+            ext_cfg.write_text("{}", encoding="utf-8")
+            repo3 = Path(td) / "repo3"
+            (repo3 / ".sdlc").mkdir(parents=True)
+            (repo3 / ".sdlc" / "config.json").symlink_to(ext_cfg)
+            with self.assertRaises(wam.WireError):
+                wam.wire_repo(repo3, frameworks=["lean-sdlc"])
+            self.assertFalse((repo3 / "AGENTS.md").exists())
+            self.assertEqual(ext_cfg.read_text(encoding="utf-8"), "{}")
 
     def test_third_file_symlinks_preserved_and_external_or_dangling_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:

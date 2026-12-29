@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Deterministic Launch Readiness & Completeness Gate for `virtual-customer-lab` (v2).
+"""Deterministic Launch Readiness & Completeness Gate for `virtual-customer-lab` (v2.1).
 
 Reconciles a Customer Lab run manifest against all submitted Persona JSON reports:
-  - Enforces 100% expected persona roster coverage (missing/duplicate/unexpected -> INCOMPLETE).
-  - Verifies every report matches exact `run_id` and `artifact_sha256`.
-  - Validates verdicts (`BUY_NOW`, `LEAN_BUY`, `WAIT_FOR_FIX`, `WONT_BUY`), scores
-    (`0..10`), non-empty `prd_checks`, and mandatory screenshot proof for every `P0`/`P1`.
-  - Verifies every `required_fix_ids` item was verified `fixed: true`.
+  - Enforces 100% unique expected persona roster coverage (missing/duplicate/unexpected -> INCOMPLETE).
+  - Enforces full `persona-report.schema.json` contract (`additionalProperties: false`,
+    strict types, non-empty required strings, strict bool `fixed` in `fix_verifications`).
+  - Validates finite `min_buy_now_ratio` in `(0.0, 1.0]` (NaN/Inf/string/bool -> INCOMPLETE).
+  - Verifies every report matches exact `run_id` and `artifact_sha256` (`len >= 7`).
+  - Requires screenshot evidence (and file existence with `--require-screenshot-files`)
+    for EVERY `P0`/`P1` finding AND every `required_fix_ids` verification.
+  - Treats any `prd_checks[].status == "BUG"` with zero corresponding bug findings
+    (`P0`/`P1`/`P2`) as a launch blocker (`BLOCKED`).
   - Checks post-lab health audit (`crashes == 0`, `leaks == 0`, `orphan_artifacts == 0`).
 
 Exit codes:
   0 -> READY (all completeness, evidence, health, and BUY_NOW launch criteria met)
-  1 -> BLOCKED (evidence complete, but P0/P1/fix/health/BUY_NOW blockers remain)
+  1 -> BLOCKED (evidence complete, but P0/P1/fix/health/BUY_NOW/unlogged-BUG blockers remain)
   2 -> INCOMPLETE (missing persona reports, stale run_id/artifact_sha256, or malformed evidence)
 
 Python 3.9+ stdlib only (zero external dependencies).
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -32,6 +37,37 @@ EXIT_INCOMPLETE = 2
 VALID_VERDICTS = frozenset({"BUY_NOW", "LEAN_BUY", "WAIT_FOR_FIX", "WONT_BUY"})
 VALID_PRD_STATUS = frozenset({"PASS", "UX_FRICTION", "BUG"})
 VALID_SEVERITIES = frozenset({"P0", "P1", "P2", "IDEA"})
+
+REPORT_REQUIRED_KEYS = frozenset(
+    {
+        "run_id",
+        "artifact_sha256",
+        "persona_id",
+        "persona_name",
+        "score_out_of_10",
+        "verdict",
+        "prd_checks",
+        "fix_verifications",
+        "findings",
+        "aha_moments",
+        "customer_quote",
+    }
+)
+PRD_CHECK_KEYS = frozenset({"prd_id", "status", "notes", "screenshot"})
+FIX_VERIF_KEYS = frozenset({"item", "fixed", "notes", "screenshot"})
+FINDING_KEYS = frozenset({"severity", "title", "details", "screenshot"})
+
+
+def _is_nonempty_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _is_optional_str(val: Any) -> bool:
+    return val is None or isinstance(val, str)
+
+
+def _screenshot_exists(reports_dir: Path, shot: str) -> bool:
+    return (reports_dir / shot).is_file() or Path(shot).is_file()
 
 
 def evaluate_customer_lab(
@@ -53,18 +89,61 @@ def evaluate_customer_lab(
     if not isinstance(manifest, dict):
         return EXIT_INCOMPLETE, {"status": "INCOMPLETE", "incomplete_reasons": ["Manifest must be a JSON object"]}
 
-    run_id = str(manifest.get("run_id") or "").strip()
-    artifact_sha = str(manifest.get("artifact_sha256") or "").strip()
-    expected_personas = [str(p).strip() for p in (manifest.get("expected_personas") or []) if str(p).strip()]
-    required_fixes = [str(f).strip() for f in (manifest.get("required_fix_ids") or []) if str(f).strip()]
-    min_buy_now_ratio = float(manifest.get("min_buy_now_ratio", 0.75))
+    run_id = str(manifest.get("run_id") or "").strip() if isinstance(manifest.get("run_id"), str) else ""
+    artifact_sha = str(manifest.get("artifact_sha256") or "").strip() if isinstance(manifest.get("artifact_sha256"), str) else ""
+
+    raw_expected = manifest.get("expected_personas")
+    expected_personas: List[str] = []
+    if not isinstance(raw_expected, list) or not raw_expected:
+        incomplete_reasons.append("Manifest must list non-empty 'expected_personas' array")
+    else:
+        seen_exp: Set[str] = set()
+        for idx, item in enumerate(raw_expected):
+            if not _is_nonempty_str(item):
+                incomplete_reasons.append(f"Manifest expected_personas[{idx}] must be a non-empty string")
+                continue
+            p = item.strip()
+            if p in seen_exp:
+                incomplete_reasons.append(f"Manifest expected_personas contains duplicate persona_id '{p}'")
+                continue
+            seen_exp.add(p)
+            expected_personas.append(p)
+
+    raw_fixes = manifest.get("required_fix_ids", [])
+    required_fixes: List[str] = []
+    if not isinstance(raw_fixes, list):
+        incomplete_reasons.append("Manifest 'required_fix_ids' must be an array of strings")
+    else:
+        seen_rfix: Set[str] = set()
+        for idx, item in enumerate(raw_fixes):
+            if not _is_nonempty_str(item):
+                incomplete_reasons.append(f"Manifest required_fix_ids[{idx}] must be a non-empty string")
+                continue
+            f = item.strip()
+            if f in seen_rfix:
+                incomplete_reasons.append(f"Manifest required_fix_ids contains duplicate entry '{f}'")
+                continue
+            seen_rfix.add(f)
+            required_fixes.append(f)
+
+    raw_ratio = manifest.get("min_buy_now_ratio", 0.75)
+    min_buy_now_ratio = 0.75
+    if (
+        not isinstance(raw_ratio, (int, float))
+        or isinstance(raw_ratio, bool)
+        or not math.isfinite(float(raw_ratio))
+        or not (0.0 < float(raw_ratio) <= 1.0)
+    ):
+        incomplete_reasons.append(
+            f"Manifest 'min_buy_now_ratio' must be a finite number in (0, 1], got {raw_ratio!r}"
+        )
+    else:
+        min_buy_now_ratio = float(raw_ratio)
 
     if not run_id:
-        incomplete_reasons.append("Manifest missing 'run_id'")
-    if not artifact_sha:
-        incomplete_reasons.append("Manifest missing 'artifact_sha256'")
-    if not expected_personas:
-        incomplete_reasons.append("Manifest must list non-empty 'expected_personas'")
+        incomplete_reasons.append("Manifest missing non-empty 'run_id'")
+    if len(artifact_sha) < 7:
+        incomplete_reasons.append("Manifest missing valid 'artifact_sha256' (min length 7)")
     if not reports_dir.is_dir():
         incomplete_reasons.append(f"Reports directory missing: {reports_dir}")
 
@@ -80,6 +159,7 @@ def evaluate_customer_lab(
     p2_count = 0
     idea_count = 0
     fix_results: Dict[str, bool] = {}
+    fix_screenshots: Dict[str, List[Tuple[str, Optional[str]]]] = {}
 
     report_files = sorted(reports_dir.glob("*.json"))
     for rf in report_files:
@@ -92,29 +172,50 @@ def evaluate_customer_lab(
             incomplete_reasons.append(f"Report {rf.name} must be a JSON object")
             continue
 
-        pid = str(rep.get("persona_id") or "").strip()
+        missing_top = sorted(REPORT_REQUIRED_KEYS - set(rep.keys()))
+        extra_top = sorted(set(rep.keys()) - REPORT_REQUIRED_KEYS)
+        if missing_top:
+            incomplete_reasons.append(f"Report {rf.name} missing required field(s): {missing_top}")
+            continue
+        if extra_top:
+            incomplete_reasons.append(f"Report {rf.name} has unknown extra field(s): {extra_top}")
+
+        pid = rep["persona_id"].strip() if _is_nonempty_str(rep["persona_id"]) else ""
         if not pid:
-            incomplete_reasons.append(f"Report {rf.name} missing 'persona_id'")
+            incomplete_reasons.append(f"Report {rf.name} invalid 'persona_id'")
             continue
         if pid in seen_personas:
             incomplete_reasons.append(f"Duplicate report for persona_id '{pid}'")
             continue
         seen_personas.add(pid)
 
-        if str(rep.get("run_id") or "") != run_id:
-            incomplete_reasons.append(f"Persona '{pid}' stale run_id={rep.get('run_id')!r} != {run_id!r}")
-        if str(rep.get("artifact_sha256") or "") != artifact_sha:
+        if not _is_nonempty_str(rep["persona_name"]):
+            incomplete_reasons.append(f"Persona '{pid}' missing non-empty 'persona_name'")
+        if not _is_nonempty_str(rep["customer_quote"]):
+            incomplete_reasons.append(f"Persona '{pid}' missing non-empty 'customer_quote'")
+        aha = rep["aha_moments"]
+        if not isinstance(aha, list) or not all(isinstance(x, str) for x in aha):
+            incomplete_reasons.append(f"Persona '{pid}' 'aha_moments' must be an array of strings")
+
+        if rep["run_id"] != run_id:
+            incomplete_reasons.append(f"Persona '{pid}' stale run_id={rep['run_id']!r} != {run_id!r}")
+        if rep["artifact_sha256"] != artifact_sha:
             incomplete_reasons.append(
-                f"Persona '{pid}' stale artifact_sha256={rep.get('artifact_sha256')!r} != {artifact_sha!r}"
+                f"Persona '{pid}' stale artifact_sha256={rep['artifact_sha256']!r} != {artifact_sha!r}"
             )
 
-        score = rep.get("score_out_of_10")
-        if not isinstance(score, (int, float)) or isinstance(score, bool) or not (0.0 <= float(score) <= 10.0):
+        score = rep["score_out_of_10"]
+        if (
+            not isinstance(score, (int, float))
+            or isinstance(score, bool)
+            or not math.isfinite(float(score))
+            or not (0.0 <= float(score) <= 10.0)
+        ):
             incomplete_reasons.append(f"Persona '{pid}' invalid score_out_of_10={score!r}")
         else:
             scores.append(float(score))
 
-        verdict = rep.get("verdict")
+        verdict = rep["verdict"]
         if verdict not in VALID_VERDICTS:
             incomplete_reasons.append(f"Persona '{pid}' invalid verdict={verdict!r} (allowed: {sorted(VALID_VERDICTS)})")
         else:
@@ -122,21 +223,66 @@ def evaluate_customer_lab(
             if verdict == "BUY_NOW":
                 buy_now_count += 1
 
-        prd_checks = rep.get("prd_checks")
+        prd_checks = rep["prd_checks"]
+        prd_bug_count = 0
         if not isinstance(prd_checks, list) or not prd_checks:
             incomplete_reasons.append(f"Persona '{pid}' has empty prd_checks")
         else:
             for idx, chk in enumerate(prd_checks):
-                if not isinstance(chk, dict) or chk.get("status") not in VALID_PRD_STATUS:
-                    incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] invalid status")
+                if not isinstance(chk, dict):
+                    incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] must be an object")
+                    continue
+                m_c = sorted(PRD_CHECK_KEYS - set(chk.keys()))
+                e_c = sorted(set(chk.keys()) - PRD_CHECK_KEYS)
+                if m_c or e_c:
+                    incomplete_reasons.append(
+                        f"Persona '{pid}' prd_checks[{idx}] schema mismatch (missing={m_c}, extra={e_c})"
+                    )
+                    continue
+                if not _is_nonempty_str(chk["prd_id"]):
+                    incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] missing non-empty 'prd_id'")
+                if chk["status"] not in VALID_PRD_STATUS:
+                    incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] invalid status={chk['status']!r}")
+                elif chk["status"] == "BUG":
+                    prd_bug_count += 1
+                if not _is_nonempty_str(chk["notes"]):
+                    incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] missing non-empty 'notes'")
+                if not _is_optional_str(chk["screenshot"]):
+                    incomplete_reasons.append(f"Persona '{pid}' prd_checks[{idx}] screenshot must be string or null")
 
-        for fv in rep.get("fix_verifications") or []:
-            if isinstance(fv, dict) and isinstance(fv.get("item"), str) and isinstance(fv.get("fixed"), bool):
+        fix_verifs = rep["fix_verifications"]
+        if not isinstance(fix_verifs, list):
+            incomplete_reasons.append(f"Persona '{pid}' 'fix_verifications' must be an array")
+        else:
+            for idx, fv in enumerate(fix_verifs):
+                if not isinstance(fv, dict):
+                    incomplete_reasons.append(f"Persona '{pid}' fix_verifications[{idx}] must be an object")
+                    continue
+                m_f = sorted(FIX_VERIF_KEYS - set(fv.keys()))
+                e_f = sorted(set(fv.keys()) - FIX_VERIF_KEYS)
+                if m_f or e_f:
+                    incomplete_reasons.append(
+                        f"Persona '{pid}' fix_verifications[{idx}] schema mismatch (missing={m_f}, extra={e_f})"
+                    )
+                    continue
+                if not _is_nonempty_str(fv["item"]):
+                    incomplete_reasons.append(f"Persona '{pid}' fix_verifications[{idx}] missing non-empty 'item'")
+                    continue
+                if not isinstance(fv["fixed"], bool):
+                    incomplete_reasons.append(
+                        f"Persona '{pid}' fix_verifications[{idx}] 'fixed' must be boolean, got {fv['fixed']!r}"
+                    )
+                    continue
+                if not _is_nonempty_str(fv["notes"]):
+                    incomplete_reasons.append(f"Persona '{pid}' fix_verifications[{idx}] missing non-empty 'notes'")
+                if not _is_optional_str(fv["screenshot"]):
+                    incomplete_reasons.append(f"Persona '{pid}' fix_verifications[{idx}] screenshot must be string or null")
                 item_id = fv["item"].strip()
-                # If multiple personas check the same fix, ALL must report fixed=True.
                 fix_results[item_id] = fix_results.get(item_id, True) and fv["fixed"]
+                fix_screenshots.setdefault(item_id, []).append((pid, fv["screenshot"]))
 
-        findings = rep.get("findings")
+        findings = rep["findings"]
+        persona_bug_findings = 0
         if not isinstance(findings, list):
             incomplete_reasons.append(f"Persona '{pid}' missing findings array")
             continue
@@ -144,25 +290,48 @@ def evaluate_customer_lab(
             if not isinstance(f, dict):
                 incomplete_reasons.append(f"Persona '{pid}' findings[{idx}] must be an object")
                 continue
-            sev = f.get("severity")
+            m_g = sorted(FINDING_KEYS - set(f.keys()))
+            e_g = sorted(set(f.keys()) - FINDING_KEYS)
+            if m_g or e_g:
+                incomplete_reasons.append(
+                    f"Persona '{pid}' findings[{idx}] schema mismatch (missing={m_g}, extra={e_g})"
+                )
+                continue
+            sev = f["severity"]
             if sev not in VALID_SEVERITIES:
                 incomplete_reasons.append(f"Persona '{pid}' findings[{idx}] invalid severity={sev!r}")
                 continue
-            shot = f.get("screenshot")
+            if not _is_nonempty_str(f["title"]):
+                incomplete_reasons.append(f"Persona '{pid}' findings[{idx}] missing non-empty 'title'")
+            if not _is_nonempty_str(f["details"]):
+                incomplete_reasons.append(f"Persona '{pid}' findings[{idx}] missing non-empty 'details'")
+            shot = f["screenshot"]
+            if not _is_optional_str(shot):
+                incomplete_reasons.append(f"Persona '{pid}' findings[{idx}] screenshot must be string or null")
+                continue
             if sev in ("P0", "P1"):
-                if not isinstance(shot, str) or not shot.strip():
-                    incomplete_reasons.append(f"Persona '{pid}' {sev} finding '{f.get('title')}' missing required screenshot evidence")
-                elif require_screenshot_files and not (reports_dir / shot).is_file() and not Path(shot).is_file():
+                persona_bug_findings += 1
+                if not _is_nonempty_str(shot):
+                    incomplete_reasons.append(
+                        f"Persona '{pid}' {sev} finding '{f['title']}' missing required screenshot evidence"
+                    )
+                elif require_screenshot_files and not _screenshot_exists(reports_dir, shot.strip()):
                     incomplete_reasons.append(f"Persona '{pid}' {sev} screenshot file missing: {shot}")
-                entry = {"persona_id": pid, "severity": sev, "title": f.get("title", ""), "screenshot": shot}
+                entry = {"persona_id": pid, "severity": sev, "title": f["title"], "screenshot": shot}
                 if sev == "P0":
                     p0_findings.append(entry)
                 else:
                     p1_findings.append(entry)
             elif sev == "P2":
+                persona_bug_findings += 1
                 p2_count += 1
             elif sev == "IDEA":
                 idea_count += 1
+
+        if prd_bug_count > 0 and persona_bug_findings == 0:
+            blocker_reasons.append(
+                f"Persona '{pid}' marked {prd_bug_count} prd_checks as BUG without recording any P0/P1/P2 finding"
+            )
 
     # Roster completeness checks
     expected_set = set(expected_personas)
@@ -173,12 +342,23 @@ def evaluate_customer_lab(
     if unexpected_personas:
         incomplete_reasons.append(f"Unexpected persona report(s): {unexpected_personas}")
 
-    # Prior fix verification completeness
+    # Prior fix verification completeness + evidence check
     for rfix in required_fixes:
         if rfix not in fix_results:
             incomplete_reasons.append(f"Required prior fix not verified in any report: '{rfix}'")
-        elif not fix_results[rfix]:
-            blocker_reasons.append(f"Required prior fix FAILED verification: '{rfix}'")
+        else:
+            ev_list = fix_screenshots.get(rfix, [])
+            for ev_pid, ev_shot in ev_list:
+                if not _is_nonempty_str(ev_shot):
+                    incomplete_reasons.append(
+                        f"Required prior fix '{rfix}' verified by '{ev_pid}' missing required screenshot evidence"
+                    )
+                elif require_screenshot_files and not _screenshot_exists(reports_dir, ev_shot.strip()):
+                    incomplete_reasons.append(
+                        f"Required prior fix '{rfix}' screenshot file missing for '{ev_pid}': {ev_shot}"
+                    )
+            if not fix_results[rfix]:
+                blocker_reasons.append(f"Required prior fix FAILED verification: '{rfix}'")
 
     # Post-lab health audit check
     health = manifest.get("health")
@@ -243,7 +423,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Deterministic Launch Readiness gate for Virtual Customer Lab")
     parser.add_argument("--manifest", required=True, type=Path, help="Lab run manifest JSON")
     parser.add_argument("--reports-dir", required=True, type=Path, help="Directory of Persona report JSONs")
-    parser.add_argument("--require-screenshot-files", action="store_true", help="Verify P0/P1 screenshot files exist on disk")
+    parser.add_argument("--require-screenshot-files", action="store_true", help="Verify P0/P1 & required-fix screenshot files exist on disk")
     args = parser.parse_args(argv)
 
     code, payload = evaluate_customer_lab(

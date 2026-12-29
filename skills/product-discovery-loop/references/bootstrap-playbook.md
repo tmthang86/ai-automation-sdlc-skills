@@ -77,12 +77,12 @@ Seed messy real names (Vietnamese/CJK/Emoji, long titles), empty (`0`), singular
 
 ### 6. GitHub Labels & Incremental Wiring
 - If using GitHub Issues, create labels once (`discovery:proposed`, `discovery:bug`, `discovery:uiux`, `discovery:perf`, `discovery:enhancement`, `discovery:approved`, `discovery:deferred`, `discovery:rejected`) via `gh label create ... --force`.
-- Wire incrementally without unwiring other frameworks:
+- Wire incrementally without unwiring other frameworks (using the installed `sdlc-setup` skill directory):
   ```bash
-  python3 ../sdlc-setup/scripts/wire_agents_md.py --repo . --add product-discovery-loop
+  python3 ~/.agents/skills/sdlc-setup/scripts/wire_agents_md.py --repo . --add product-discovery-loop
   ```
 
 ## Step 4 — Mandatory Self-Verification Checklist
-- [ ] `discovery_policy.py check-action` refuses `"Delete account"`, `"Xóa tài khoản"`, nameless icon click `{"op":"click","name":""}`, and external prod URLs; `check-request` blocks unallowlisted `POST`.
-- [ ] `run_discovery.sh --repo . --harness dry-run --no-quota-check` exits `0` cleanly (creating `.discovery/state/` and writing `last_run.json`).
+- [ ] `discovery_policy.py check-action` refuses `"Delete account"`, `"Xóa tài khoản"` (both NFC and NFD), `"Gỡ bỏ"`, nameless icon click `{"op":"click","name":""}`, and external/prod URLs; `check-request` blocks unallowlisted `POST`.
+- [ ] `run_discovery.sh --repo . --harness dry-run --no-quota-check` exits `0` cleanly (verifying gate + reservation and releasing the reservation WITHOUT advancing `last_sha` or schedule state).
 - [ ] `.discovery/state/` is in `.gitignore` and zero secrets were committed.

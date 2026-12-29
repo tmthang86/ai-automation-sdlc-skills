@@ -105,6 +105,53 @@ class CustomerLabGateTests(unittest.TestCase):
             code, _ = clg.evaluate_customer_lab(manifest_path, reports)
             self.assertEqual(code, clg.EXIT_INCOMPLETE)
 
+            # 6. Contradictory prd_checks BUG with empty findings -> BLOCKED (F11)!
+            bad_prd = _make_report("P4", verdict="BUY_NOW")
+            bad_prd["prd_checks"] = [{"prd_id": "A1", "status": "BUG", "notes": "Broken checkout", "screenshot": "b.png"}]
+            (reports / "P4.json").write_text(json.dumps(bad_prd), encoding="utf-8")
+            code, res = clg.evaluate_customer_lab(manifest_path, reports)
+            self.assertEqual(code, clg.EXIT_BLOCKED, res)
+
+            # 7. Malformed fix_verifications ("fixed": "false" string) & missing required-fix screenshot -> INCOMPLETE (F11 / R2-F10)
+            (reports / "P4.json").write_text(
+                json.dumps(_make_report("P4", fixes=[{"item": "FIX-1", "fixed": "false", "notes": "bad", "screenshot": "x.png"}])),
+                encoding="utf-8",
+            )
+            code, _ = clg.evaluate_customer_lab(manifest_path, reports)
+            self.assertEqual(code, clg.EXIT_INCOMPLETE)
+
+            (reports / "P4.json").write_text(json.dumps(_make_report("P4", verdict="BUY_NOW")), encoding="utf-8")
+            (reports / "P1.json").write_text(
+                json.dumps(_make_report("P1", fixes=[{"item": "FIX-1", "fixed": True, "notes": "ok", "screenshot": None}])),
+                encoding="utf-8",
+            )
+            code, res = clg.evaluate_customer_lab(manifest_path, reports)
+            self.assertEqual(code, clg.EXIT_INCOMPLETE)
+            self.assertIn("missing required screenshot", " ".join(res["incomplete_reasons"]))
+
+            # Restore P1 screenshot and test --require-screenshot-files checks fix screenshot existence!
+            (reports / "P1.json").write_text(
+                json.dumps(_make_report("P1", fixes=[{"item": "FIX-1", "fixed": True, "notes": "ok", "screenshot": "fix1.png"}])),
+                encoding="utf-8",
+            )
+            code_missing_file, _ = clg.evaluate_customer_lab(manifest_path, reports, require_screenshot_files=True)
+            self.assertEqual(code_missing_file, clg.EXIT_INCOMPLETE)
+            (reports / "fix1.png").write_bytes(b"fake")
+            code_has_file, _ = clg.evaluate_customer_lab(manifest_path, reports, require_screenshot_files=True)
+            self.assertEqual(code_has_file, clg.EXIT_READY)
+
+            # 8. NaN / non-finite / string min_buy_now_ratio & duplicate expected_personas -> INCOMPLETE (F11 / R2-F10)
+            for bad_ratio in ("NaN", 0.0, -0.5, 1.5, True):
+                m_bad = {**manifest, "min_buy_now_ratio": bad_ratio}
+                manifest_path.write_text(json.dumps(m_bad), encoding="utf-8")
+                code_r, _ = clg.evaluate_customer_lab(manifest_path, reports)
+                self.assertEqual(code_r, clg.EXIT_INCOMPLETE, f"Ratio {bad_ratio!r} must be INCOMPLETE")
+
+            m_dup = {**manifest, "expected_personas": ["P1", "P1", "P2", "P3"]}
+            manifest_path.write_text(json.dumps(m_dup), encoding="utf-8")
+            code_dup, _ = clg.evaluate_customer_lab(manifest_path, reports)
+            self.assertEqual(code_dup, clg.EXIT_INCOMPLETE)
+
 
 if __name__ == "__main__":
     unittest.main()

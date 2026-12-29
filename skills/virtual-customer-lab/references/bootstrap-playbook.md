@@ -31,8 +31,8 @@ Cover distinct real-world buyer archetypes tailored to the product (start with 5
 Add `.customer-lab/runs/` to `.gitignore`. Keep only curated Lab Reports (`docs/reports/<YYYY-MM-DD>-customer-lab-<ver>.md`) and small verified Evidence Packs (`docs/evidence/.../`) in git.
 
 ## Step 4 — Incremental Wiring & Dry-Run Check
-1. Wire incrementally without unwiring other enabled frameworks:
+1. Wire incrementally without unwiring other enabled frameworks (using the installed `sdlc-setup` skill directory):
    ```bash
-   python3 ../sdlc-setup/scripts/wire_agents_md.py --repo . --add virtual-customer-lab
+   python3 ~/.agents/skills/sdlc-setup/scripts/wire_agents_md.py --repo . --add virtual-customer-lab
    ```
 2. Verify `seed-world.*` runs cleanly in a non-developer environment, resets completely between personas, and contains zero personal credentials or production URLs.

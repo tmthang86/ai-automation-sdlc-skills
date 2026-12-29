@@ -227,10 +227,18 @@ def decode_png_rgb(path: Path, *, allow_pillow: bool = True) -> Tuple[int, int, 
 
     bpp = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
     stride = width * bpp
-    decompressed = zlib.decompress(b"".join(idat_parts))
     expected = height * (1 + stride)
-    if len(decompressed) < expected:
-        raise ValueError(f"Truncated PNG image data in {path}")
+    decomp = zlib.decompressobj()
+    decompressed = decomp.decompress(b"".join(idat_parts), expected + 1)
+    if decomp.unconsumed_tail:
+        raise ValueError(f"PNG decompressed data exceeds expected size ({expected} bytes) in {path}")
+    tail = decomp.flush()
+    if tail:
+        decompressed += tail
+    if not decomp.eof:
+        raise ValueError(f"Truncated/incomplete zlib stream in {path}")
+    if len(decompressed) != expected:
+        raise ValueError(f"PNG image data length {len(decompressed)} != expected {expected} in {path}")
 
     trns_gray: Optional[int] = None
     trns_rgb: Optional[Tuple[int, int, int]] = None

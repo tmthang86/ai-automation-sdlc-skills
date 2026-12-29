@@ -143,7 +143,7 @@ def render_managed_block(frameworks: List[str], *, project_name: str = "") -> st
         f"<!-- SDLC-SKILLS:START frameworks={fw_csv} -->",
         title,
         "",
-        "Config: `.sdlc/config.json`. **Role Guard:** If launched with a specific role brief (reviewer, auditor, blind persona), follow ONLY that brief. Otherwise auto-load the matching skill's `SKILL.md` when triggered (if missing on this host, tell the user and suggest `npx skills add tmthang86/ai-automation-sdlc-skills -g`):",
+        "Config: `.sdlc/config.json`. **Role Guard:** If launched with a specific role brief (reviewer, auditor, blind persona), follow ONLY that brief. Otherwise auto-load the matching skill's `SKILL.md` when triggered (if missing on this host, tell the user and suggest `curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash`):",
         "",
         "| Skill | Trigger | Config | Writes Code? |",
         "| :--- | :--- | :--- | :---: |",
@@ -604,7 +604,7 @@ def preflight_repo(
     if missing_siblings:
         warnings.append(
             f"Missing sibling skills beside sdlc-setup: {', '.join(missing_siblings)} "
-            "(install full suite via `./install.sh` or `npx skills add tmthang86/ai-automation-sdlc-skills -g`)."
+            "(install/upgrade full suite via `curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash`)."
         )
     if not cfg_valid and cfg_error:
         warnings.append(cfg_error)

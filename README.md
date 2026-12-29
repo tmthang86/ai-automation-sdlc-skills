@@ -4,27 +4,22 @@ A composable, hardened, low-token Agent Skills suite for **Antigravity**, **Clau
 
 ---
 
-## Install Across Machines (macOS / Linux)
+## Install & Upgrade (macOS / Linux)
 
-### Global Install (Available in Every Project — Recommended)
+Use the **single global install & upgrade command** on every machine (clones/updates `~/.local/share/ai-automation-sdlc-skills` via `git pull --ff-only` and symlinks all 5 skills):
 
 ```bash
-# Option 1: One-line remote install (clones to ~/.local/share/ai-automation-sdlc-skills & symlinks)
 curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash
-
-# Option 2: Clone & symlink (recommended — update anytime via `git pull`)
-git clone https://github.com/tmthang86/ai-automation-sdlc-skills.git ~/Projects/ai-automation-sdlc-skills
-cd ~/Projects/ai-automation-sdlc-skills && ./install.sh
-
-# Option 3: Agent Skills CLI (requires Node.js; pass `-g` for user-wide global install)
-npx skills add tmthang86/ai-automation-sdlc-skills -g
 ```
 
-By default, `./install.sh` links all 5 skills into:
-- `~/.agents/skills/` (discovered by **Antigravity**, **Codex CLI**, and **AgentDesk**)
-- `~/.claude/skills/` (discovered by **Claude Code**)
-
-*(Note: omitting `-g` on `npx skills add` installs into the current project only.)*
+- **Install (first time):** Clones the repo into `${XDG_DATA_HOME:-$HOME/.local/share}/ai-automation-sdlc-skills` and symlinks all 5 skills into:
+  - `~/.agents/skills/` (discovered by **Antigravity**, **Codex CLI**, and **AgentDesk**)
+  - `~/.claude/skills/` (discovered by **Claude Code**)
+- **Upgrade (anytime):** Re-run the **exact same `curl ... | bash` command** (or run `git -C "${XDG_DATA_HOME:-$HOME/.local/share}/ai-automation-sdlc-skills" pull --ff-only`). All symlinked harnesses pick up updates immediately on the next session.
+- **Migrating from an older manual clone or `npx skills add` install (one-time):** Pass `--force` once to replace old symlinks/copies safely:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --force
+  ```
 
 ---
 
@@ -56,14 +51,20 @@ Open **any** project repository in Antigravity, Claude Code, Codex CLI, or Agent
 
 ## Installer Options & Verification
 
-```bash
-./install.sh --only sdlc-setup,lean-sdlc,product-discovery-loop
-./install.sh --copy --targets agents,claude,codex,gemini
-./install.sh --dry-run
-./install.sh --uninstall
-./install.sh --force   # explicitly allow replacing/removing an existing unowned directory
+Pass any flag to the same `curl` installer via `bash -s -- <flags>`:
 
-# Run full test suite (Python 3.9+ stdlib, zero external dependencies)
+```bash
+# Preview actions without touching the filesystem
+curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --dry-run
+
+# Install/upgrade a subset of skills or extra targets (agents, claude, codex, gemini)
+curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --only sdlc-setup,lean-sdlc,product-discovery-loop
+curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --targets agents,claude,codex,gemini
+
+# Uninstall owned skills cleanly
+curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --uninstall
+
+# Run full test suite from a local checkout (Python 3.9+ stdlib, zero external dependencies)
 python3 -W error -m unittest discover -s tests -v
 ```
 

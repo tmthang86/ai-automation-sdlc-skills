@@ -28,7 +28,10 @@ class WireAgentsMdTests(unittest.TestCase):
             self.assertTrue(cfg.is_file())
             txt = agents.read_text(encoding="utf-8")
             self.assertIn("Role Guard", txt)
-            self.assertIn("npx skills add tmthang86/ai-automation-sdlc-skills -g", txt)
+            self.assertIn(
+                "curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash",
+                txt,
+            )
             self.assertEqual(json.loads(cfg.read_text())["enabled"], list(wam.ALL_FRAMEWORKS))
 
     def test_byte_idempotence_crlf_permissions_incremental_add_and_remove_noop(self) -> None:

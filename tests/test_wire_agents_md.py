@@ -252,6 +252,69 @@ class WireAgentsMdTests(unittest.TestCase):
             self.assertEqual(wam.main(["--preflight", "--repo", str(repo)]), 0)
             self.assertEqual(wam.main(["--preflight", "--repo", str(repo), "--frameworks", "all"]), 2)
 
+            # 4. Upgrade detection: outdated managed block, outdated .sdlc/config.json, qa-engine v2.1, missing hooks
+            up_repo = root / "UpgradeApp"
+            up_repo.mkdir()
+            (up_repo / ".sdlc").mkdir()
+            (up_repo / ".sdlc" / "config.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "project": "UpgradeApp",
+                        "enabled": ["lean-sdlc", "zero-touch-qa"],
+                        "configs": {"qa_manifest": "qa-engine.json"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (up_repo / "AGENTS.md").write_text(
+                "# Rules\n\n"
+                "<!-- SDLC-SKILLS:START frameworks=lean-sdlc,zero-touch-qa -->\n"
+                "old block referencing npx skills add\n"
+                "<!-- SDLC-SKILLS:END -->\n",
+                encoding="utf-8",
+            )
+            (up_repo / "CLAUDE.md").symlink_to("AGENTS.md")
+            (up_repo / "qa-engine.json").write_text(
+                json.dumps({"schema_version": "2.1", "project": "UpgradeApp", "platform": "macos-appkit", "layers": {}}),
+                encoding="utf-8",
+            )
+
+            pf_up = wam.preflight_repo(
+                up_repo,
+                home=fake_home,
+                env={},
+                which_fn=lambda name: f"/usr/bin/{name}" if name in ("claude", "agy") else None,
+                extra_app_paths=(),
+                check_gh_auth=False,
+            )
+            self.assertEqual(pf_up["setup_mode"], "upgrade")
+            self.assertTrue(pf_up["instruction_files"]["managed_block_present"])
+            self.assertTrue(pf_up["instruction_files"]["managed_block_outdated"])
+            self.assertGreater(pf_up["instruction_files"]["agents_md"]["bytes"], 0)
+            self.assertGreater(pf_up["instruction_files"]["agents_md"]["lines"], 0)
+            self.assertTrue(pf_up["existing_frameworks"]["config_outdated"])
+            self.assertEqual(pf_up["existing_frameworks"]["qa_schema_version"], "2.1")
+            recs = "\n".join(pf_up["upgrade_recommendations"])
+            self.assertIn("Refresh outdated SDLC-SKILLS managed block", recs)
+            self.assertIn("Update .sdlc/config.json", recs)
+            self.assertIn("schema_version 2.1 -> 2.2", recs)
+            self.assertIn(".agents/hooks.json", recs)
+            self.assertIn(".claude/settings.json", recs)
+
+            # After re-wiring, managed_block_outdated and config_outdated both become False!
+            wam.wire_repo(up_repo, frameworks=["lean-sdlc", "zero-touch-qa"])
+            pf_after = wam.preflight_repo(
+                up_repo,
+                home=fake_home,
+                env={},
+                which_fn=lambda _: None,
+                extra_app_paths=(),
+                check_gh_auth=False,
+            )
+            self.assertFalse(pf_after["instruction_files"]["managed_block_outdated"])
+            self.assertFalse(pf_after["existing_frameworks"]["config_outdated"])
+
     def test_symlink_modes_wrong_case_separate_files_and_config_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

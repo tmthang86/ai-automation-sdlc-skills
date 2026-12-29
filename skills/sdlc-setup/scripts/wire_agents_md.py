@@ -432,7 +432,16 @@ def _inspect_instruction_entry(
     path: Path, present: bool, repo_real: Path, *, allow_external: bool
 ) -> Dict[str, Any]:
     if not present:
-        return {"present": False, "is_symlink": False, "symlink_target": None, "resolved": None, "valid": True, "error": None}
+        return {
+            "present": False,
+            "is_symlink": False,
+            "symlink_target": None,
+            "resolved": None,
+            "bytes": 0,
+            "lines": 0,
+            "valid": True,
+            "error": None,
+        }
     is_sym = path.is_symlink()
     raw_target = os.readlink(path) if is_sym else None
     try:
@@ -443,14 +452,20 @@ def _inspect_instruction_entry(
                 "is_symlink": is_sym,
                 "symlink_target": raw_target,
                 "resolved": str(real),
+                "bytes": 0,
+                "lines": 0,
                 "valid": False,
                 "error": f"Path is not a regular file: {real}",
             }
+        raw_bytes = real.read_bytes()
+        line_cnt = len(raw_bytes.decode("utf-8", errors="replace").splitlines())
         return {
             "present": True,
             "is_symlink": is_sym,
             "symlink_target": raw_target,
             "resolved": str(real),
+            "bytes": len(raw_bytes),
+            "lines": line_cnt,
             "valid": True,
             "error": None,
         }
@@ -460,6 +475,8 @@ def _inspect_instruction_entry(
             "is_symlink": is_sym,
             "symlink_target": raw_target,
             "resolved": None,
+            "bytes": 0,
+            "lines": 0,
             "valid": False,
             "error": str(exc),
         }
@@ -515,7 +532,7 @@ def preflight_repo(
     check_gh_auth: bool = True,
     skills_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Zero-mutation survey of host harnesses, instruction files, git, sibling skills, and stack."""
+    """Zero-mutation survey of host harnesses, instruction files, git, sibling skills, stack, and upgrade state."""
     if not repo.exists() or not repo.is_dir():
         raise WireError(f"Repository path does not exist or is not a directory: {repo}")
     repo_real = Path(os.path.realpath(str(repo)))
@@ -556,9 +573,10 @@ def preflight_repo(
     cfg_exists = (repo_real / ".sdlc" / "config.json").exists() or (repo_real / ".sdlc" / "config.json").is_symlink()
     cfg_valid = True
     cfg_error: Optional[str] = None
+    real_cfg_path: Optional[Path] = None
     existing_cfg: Optional[Dict[str, Any]] = None
     try:
-        _, existing_cfg = _resolve_and_load_config(repo_real, allow_external=allow_external_target)
+        real_cfg_path, existing_cfg = _resolve_and_load_config(repo_real, allow_external=allow_external_target)
     except WireError as exc:
         cfg_valid = False
         cfg_error = str(exc)
@@ -576,15 +594,108 @@ def preflight_repo(
     if (repo_real / ".github" / "workflows").is_dir():
         stack_hints.append(".github/workflows/")
 
+    qa_manifest_rel = "qa-engine.json"
+    if isinstance(existing_cfg, dict) and isinstance(existing_cfg.get("configs"), dict):
+        cand_qa = existing_cfg["configs"].get("qa_manifest")
+        if isinstance(cand_qa, str) and cand_qa.strip() and not Path(cand_qa.strip()).is_absolute():
+            qa_manifest_rel = cand_qa.strip()
+    qa_manifest_path = repo_real / qa_manifest_rel
+    qa_schema_version: Optional[str] = None
+    qa_manifest_exists = False
+    if qa_manifest_path.is_symlink() or qa_manifest_path.exists():
+        try:
+            qa_real = _resolve_target_safe(qa_manifest_path, repo_real, allow_external=allow_external_target)
+            if qa_real.is_file():
+                qa_manifest_exists = True
+                qa_obj = json.loads(qa_real.read_text(encoding="utf-8"))
+                if isinstance(qa_obj, dict) and isinstance(qa_obj.get("schema_version"), str):
+                    qa_schema_version = qa_obj["schema_version"].strip() or None
+        except Exception:
+            qa_schema_version = None
+
     artifacts = {
         "register_md": (repo_real / "REGISTER.md").is_file(),
-        "qa_engine_json": (repo_real / "qa-engine.json").is_file(),
+        "qa_engine_json": qa_manifest_exists,
         "discovery_surface_map": (repo_real / ".discovery" / "surface-map.json").is_file(),
         "discovery_product_context": (repo_real / ".discovery" / "PRODUCT_CONTEXT.md").is_file(),
         "customer_lab_personas": (repo_real / ".customer-lab" / "personas.json").is_file(),
         "antigravity_hooks": (repo_real / ".agents" / "hooks.json").is_file(),
         "claude_settings": (repo_real / ".claude" / "settings.json").is_file(),
     }
+
+    project_suggestion = (
+        str(existing_cfg.get("project") or "") if isinstance(existing_cfg, dict) else ""
+    ) or repo_real.name
+    enabled_fws = list(existing_cfg.get("enabled") or []) if isinstance(existing_cfg, dict) else []
+
+    # Read-only check for existing managed block freshness & config schema drift (for upgrade mode).
+    managed_block_present = False
+    managed_block_outdated = False
+    managed_block_error: Optional[str] = None
+    inspected_paths: set[str] = set()
+    for info in (agents_info, claude_info):
+        res_p = info.get("resolved")
+        if not info.get("present") or not info.get("valid") or not res_p or res_p in inspected_paths:
+            continue
+        inspected_paths.add(res_p)
+        try:
+            norm_txt = Path(res_p).read_bytes().decode("utf-8").replace("\r\n", "\n")
+            s_m, e_m = inspect_markers(norm_txt, label=Path(res_p).name)
+        except WireError as exc:
+            managed_block_error = str(exc)
+            continue
+        if s_m is not None and e_m is not None:
+            managed_block_present = True
+            target_fws = enabled_fws
+            if not target_fws and s_m.group(1):
+                try:
+                    target_fws = parse_frameworks(s_m.group(1))
+                except WireError:
+                    target_fws = []
+            if target_fws:
+                expected_block = render_managed_block(target_fws, project_name=project_suggestion)
+                if norm_txt[s_m.start() : e_m.end()] != expected_block:
+                    managed_block_outdated = True
+
+    config_outdated = False
+    if existing_cfg is not None and cfg_valid and real_cfg_path is not None and real_cfg_path.is_file():
+        expected_cfg = _prepare_config_json(
+            existing_cfg, enabled_fws, project_name=project_suggestion, repo_name=repo_real.name
+        )
+        expected_cfg_bytes = (json.dumps(expected_cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if real_cfg_path.read_bytes() != expected_cfg_bytes:
+            config_outdated = True
+
+    setup_mode = (
+        "upgrade"
+        if (
+            cfg_exists
+            or managed_block_present
+            or artifacts["register_md"]
+            or artifacts["qa_engine_json"]
+            or artifacts["discovery_surface_map"]
+            or artifacts["customer_lab_personas"]
+        )
+        else "fresh"
+    )
+
+    upgrade_recommendations: List[str] = []
+    if setup_mode == "upgrade":
+        if managed_block_outdated:
+            upgrade_recommendations.append("Refresh outdated SDLC-SKILLS managed block in AGENTS.md / CLAUDE.md")
+        if config_outdated:
+            upgrade_recommendations.append("Update .sdlc/config.json to fill missing default config paths")
+        if (agents_info["present"] and not claude_info["present"]) or (
+            claude_info["present"] and not agents_info["present"]
+        ):
+            upgrade_recommendations.append("Create missing AGENTS.md / CLAUDE.md partner symlink")
+        if qa_schema_version and qa_schema_version != "2.2":
+            upgrade_recommendations.append(f"Upgrade {qa_manifest_rel} schema_version {qa_schema_version} -> 2.2")
+        if "zero-touch-qa" in enabled_fws or artifacts["qa_engine_json"]:
+            if harnesses["antigravity"]["installed"] and not artifacts["antigravity_hooks"]:
+                upgrade_recommendations.append("Optional: install Antigravity PreToolUse merge hook (.agents/hooks.json)")
+            if harnesses["claude"]["installed"] and not artifacts["claude_settings"]:
+                upgrade_recommendations.append("Optional: install Claude Code PreToolUse merge hook (.claude/settings.json)")
 
     warnings: List[str] = []
     for mm in scan["case_mismatches"]:
@@ -597,6 +708,8 @@ def preflight_repo(
         )
     if scan["override_present"]:
         warnings.append("AGENTS.override.md exists and takes precedence over AGENTS.md in Codex CLI.")
+    if managed_block_error:
+        warnings.append(managed_block_error)
     if not agents_info["valid"] and agents_info["error"]:
         warnings.append(agents_info["error"])
     if not claude_info["valid"] and claude_info["error"]:
@@ -613,12 +726,9 @@ def preflight_repo(
     elif not git_info["has_commits"]:
         warnings.append("Git repository has 0 commits (no HEAD); create an initial commit before running QA/Discovery gates.")
 
-    project_suggestion = (
-        str(existing_cfg.get("project") or "") if isinstance(existing_cfg, dict) else ""
-    ) or repo_real.name
-
     return {
         "repo": str(repo_real),
+        "setup_mode": setup_mode,
         "project_name_suggestion": project_suggestion,
         "harnesses": harnesses,
         "instruction_files": {
@@ -626,6 +736,9 @@ def preflight_repo(
             "claude_md": claude_info,
             "symlinked_together": symlinked_together,
             "separate_files": separate_files,
+            "managed_block_present": managed_block_present,
+            "managed_block_outdated": managed_block_outdated,
+            "managed_block_error": managed_block_error,
             "case_mismatches": scan["case_mismatches"],
             "agents_override_md": scan["override_present"],
             "recommended_symlink_mode": "always",
@@ -640,11 +753,14 @@ def preflight_repo(
         "existing_frameworks": {
             "config_exists": cfg_exists,
             "config_valid": cfg_valid,
+            "config_outdated": config_outdated,
             "config_error": cfg_error,
-            "enabled": list(existing_cfg.get("enabled") or []) if isinstance(existing_cfg, dict) else [],
+            "enabled": enabled_fws,
+            "qa_schema_version": qa_schema_version,
             "artifacts": artifacts,
         },
         "stack_hints": stack_hints,
+        "upgrade_recommendations": upgrade_recommendations,
         "warnings": warnings,
     }
 

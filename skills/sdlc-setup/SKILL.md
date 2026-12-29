@@ -24,31 +24,26 @@ python3 <SKILL_DIR>/scripts/wire_agents_md.py --preflight --repo .
 ```
 
 Inspect the JSON output (plus only high-signal manifests like `package.json`, `Package.swift`, `README.md`, or existing `qa-engine.json` / `.github/workflows/` to infer sensible defaults):
-1. **Detected host harnesses:** `harnesses.claude` (CLI / `~/.claude` / `Claude.app` / env), `codex`, `antigravity`, and `gh` (`installed` + `authenticated`).
-2. **Instruction files & casing:** `AGENTS.md` / `CLAUDE.md` presence, `symlinked_together`, `separate_files` (drift risk), `case_mismatches` (wrong-case `claude.md` / `agents.md` — must be fixed before wiring!), and `AGENTS.override.md` warning.
-3. **Git & sibling skills:** `git.is_repo`, `git.has_commits` (warn upfront if 0 commits because commit-pinned QA/Discovery gates require `HEAD`), `git.remote_is_github`, existing `.sdlc/config.json`, and `sibling_skills.missing` (if any selected framework is missing beside `sdlc-setup`, tell the user to install/upgrade the full suite via `curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash`).
+1. **Mode & host harnesses:** `setup_mode` (`fresh` vs `upgrade`), `upgrade_recommendations`, and `harnesses.claude` (CLI / `~/.claude` / `Claude.app` / env), `codex`, `antigravity`, and `gh` (`installed` + `authenticated`).
+2. **Instruction files & casing:** `AGENTS.md` / `CLAUDE.md` (`bytes`, `lines`, `symlinked_together`, `separate_files`, `managed_block_outdated`), `case_mismatches` (wrong-case `claude.md` / `agents.md` — must be fixed before wiring!), and `AGENTS.override.md` warning.
+3. **Git, existing configs & sibling skills:** `git.is_repo`, `git.has_commits` (warn if 0 commits because commit-pinned QA/Discovery gates require `HEAD`), `git.remote_is_github`, `existing_frameworks` (`config_outdated`, `qa_schema_version`), and `sibling_skills.missing` (if missing, tell the user to install/upgrade via `curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash`).
 
-### Step 2 — Interactive Question Cards (Multi-Turn As Needed, Never Free-Form Chat)
-Present a crisp 5-line repo + environment diagnosis (stack, existing configs, detected harnesses including Claude/Codex/Antigravity/`gh`, `AGENTS.md`/`CLAUDE.md` status, and any preflight warnings).
+### Step 2 — Interactive Question Cards (Zero-Prose Tool Call, Multi-Turn As Needed)
+**CRITICAL Question-Card Protocol (Prevents Dropped Cards):**
+1. **Check your active tool list** for a native question-card tool: `ask_question` (Antigravity), `AskUserQuestion` (Claude Code), or `ask_user` (AgentDesk).
+2. **When a card tool IS available, invoke it IMMEDIATELY with ZERO prose before the tool call:** Do **NOT** output a markdown diagnosis block or a trailing lead-in sentence (`"Choose below:"` / `"Chọn tùy chọn bên dưới:"`) before calling the tool — writing prose first causes models to end the turn and drop the tool call! Instead, put the crisp 2–4 line preflight diagnosis (detected harnesses, `AGENTS.md`/`CLAUDE.md` status, `setup_mode`, warnings/pending upgrades) **directly at the top of `questions[0].question`** so the user reads the diagnosis and clicks options in one interactive card.
+3. **Fallback ONLY when NO card tool exists in your active tool list (or the tool call fails):** Output the 5-line diagnosis followed immediately by explicit numbered multiple-choice options with `(Recommended)` first in the same message — never write `"Choose below:"` with nothing underneath.
+4. **NEVER assume implicit approval:** Do NOT edit files or run bootstrap/QA execution steps until the user explicitly selects options. If the user asks a meta-question or reports a missing card (e.g., `"no question card?"` / `"không hiện thẻ câu hỏi?"`), immediately re-invoke the card tool directly (zero preceding prose) — or print numbered fallback choices if unavailable — and wait.
 
-**Mandatory Question-Card Protocol:**
-- ALWAYS collect decisions via the host's native interactive question-card tool:
-  - **Antigravity:** `ask_question`
-  - **Claude Code:** `AskUserQuestion`
-  - **AgentDesk:** `ask_user`
-  - **Plain CLI fallback (ONLY if no card tool exists, e.g., Codex CLI):** compact numbered multiple-choice choices with `(Recommended)` first so the user can answer `defaults` or `1a, 2b`.
-- **NEVER announce questions in prose and end the turn without actually invoking the question tool.**
-- Put concrete, repo-inferred `(Recommended)` options in every card so the user clicks instead of typing essays (users can always pick the built-in write-in/"Other" option for custom values).
-- **Multi-turn at agent discretion:** Ask as many focused questions across **1 or more card rounds** as needed for this repo's complexity (skip anything already specified by the user):
-  1. **Framework & Instruction Wiring Card(s):**
-     - Which of the 4 frameworks to enable/add/remove (`lean-sdlc`, `zero-touch-qa`, `product-discovery-loop`, `virtual-customer-lab`, or `all`).
-     - Instruction wiring default: **both `AGENTS.md` + `CLAUDE.md` symlink (`--symlink-mode always`)** so Claude Code, Antigravity, Codex, and AgentDesk all stay synced (mention whether Claude was detected on this host). If `separate_files` is true, ask whether to keep both updated separately (fail-safe) or consolidate into `AGENTS.md` + `CLAUDE.md -> AGENTS.md`. If `case_mismatches` exist, confirm renaming to exact uppercase first.
-  2. **Framework-Tailoring Card Round(s) (ONLY for selected frameworks):**
+**Card Content (Adaptive Multi-Round at Agent Discretion, Concrete `(Recommended)` Options):**
+- **If `setup_mode == "upgrade"`:** Focus cards on `upgrade_recommendations` (refreshing outdated managed block / `.sdlc/config.json`, bumping `qa-engine.json` to `2.2`, installing opt-in PreToolUse hooks for detected harnesses, consolidating separate `AGENTS.md`/`CLAUDE.md`, adding/removing frameworks, or running starter verification) instead of repeating fresh-setup questions.
+- **If `setup_mode == "fresh"`:** Ask across **1 or more focused card rounds** (skip anything already specified by the user):
+  1. **Framework & Instruction Wiring:** Which of the 4 frameworks (`lean-sdlc`, `zero-touch-qa`, `product-discovery-loop`, `virtual-customer-lab`, or `all`); default instruction wiring is **both `AGENTS.md` + `CLAUDE.md` symlink (`--symlink-mode always`)** (report whether Claude was detected; offer safe keep-separate vs consolidate if `separate_files`, and confirm rename first if `case_mismatches`).
+  2. **Framework Tailoring (ONLY for selected frameworks):**
      - `lean-sdlc`: cross-model reviewer order (tailored to detected CLIs), solo PR CI vs Wave Batch CI (`scripts/ci/batch.sh`), living docs layout.
-     - `zero-touch-qa`: inferred platform & starter/merge commands, plus **opt-in PreToolUse merge hook** for detected harnesses (`.agents/hooks.json` for Antigravity, `.claude/settings.json` for Claude Code).
-     - `product-discovery-loop`: app target type (Web staging/local `base_url` + `allowed_hosts` vs Desktop/macOS/Mobile/CLI local mode), delivery channel (GitHub Issues `discovery:proposed`, AgentDesk, or local Digest), auth env vars & extra Non-Goals/Deny-List phrases.
+     - `zero-touch-qa`: inferred platform & starter/merge commands, plus **opt-in PreToolUse merge hook** for detected harnesses (`.agents/hooks.json`, `.claude/settings.json`).
+     - `product-discovery-loop`: Web staging/local (`base_url` + `allowed_hosts`) vs Desktop/macOS/Mobile/CLI local mode, delivery channel (GitHub Issues `discovery:proposed`, AgentDesk, local Digest), auth env vars & extra Non-Goals/Deny-List phrases.
      - `virtual-customer-lab`: Persona Council size (`5` MVP vs `8` pre-launch) and release artifact format.
-- Wait until required answers are received before writing files.
 
 ### Step 3 — Bootstrap Selected Frameworks (Zero Duplication, Single Wiring Pass)
 Read [references/integration-matrix.md](./references/integration-matrix.md) so shared contracts are reused (`product-discovery-loop` reuses `qa-engine.json`; `virtual-customer-lab` shares `.discovery/PRODUCT_CONTEXT.md` & `decisions.md`).

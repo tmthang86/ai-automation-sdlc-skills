@@ -198,7 +198,7 @@ for t in "${TARGET_LIST[@]}"; do
       if ! is_owned_dest "$DEST" "$SRC" "$s"; then
         if [ "$FORCE" -ne 1 ]; then
           echo "Error: destination already exists and is not verified owned by ai-automation-sdlc-skills (${s}): ${DEST}" >&2
-          echo "Re-run with --force to replace/remove it." >&2
+          echo "Re-run with --force (e.g., \`curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --force\`) to replace/remove it." >&2
           exit 1
         fi
       fi
@@ -300,8 +300,14 @@ for t in "${TARGET_LIST[@]}"; do
 done
 
 if [ "$ACTION" = "install" ]; then
+  REPO_ROOT_SRC="$(dirname "${SKILLS_ROOT}")"
+  REV_NOTE=""
+  if [ -d "${REPO_ROOT_SRC}/.git" ]; then
+    REV_SHA="$(git -C "${REPO_ROOT_SRC}" rev-parse --short HEAD 2>/dev/null || true)"
+    [ -n "$REV_SHA" ] && REV_NOTE=" @ ${REV_SHA}"
+  fi
   echo ""
-  echo "Done! Installed (${MODE} mode): ${SKILLS[*]}"
+  echo "Done! Installed (${MODE} mode${REV_NOTE}): ${SKILLS[*]}"
   echo "Next: open ANY project in Antigravity, Claude Code, Codex CLI, or AgentDesk and say:"
   echo "  \"Run sdlc-setup for this project\""
 fi

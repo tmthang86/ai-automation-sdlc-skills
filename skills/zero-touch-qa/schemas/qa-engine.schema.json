@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Zero-Touch QA Engine Project Manifest (v2.1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "project", "platform", "layers"],
+  "properties": {
+    "schema_version": { "type": "string", "minLength": 1 },
+    "project": { "type": "string", "minLength": 1 },
+    "platform": {
+      "type": "string",
+      "enum": ["web", "ios", "android", "macos-appkit", "macos-swiftui", "desktop", "electron", "flutter", "cli-api"]
+    },
+    "report_dir": { "type": "string", "default": "dist/qa-reports" },
+    "screenshot_globs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "layers": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command"],
+        "properties": {
+          "description": { "type": "string" },
+          "command": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+            ]
+          },
+          "shell": { "type": "boolean", "default": false },
+          "fast_args": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "array", "items": { "type": "string" } }
+            ]
+          },
+          "timeout_sec": { "type": "integer", "minimum": 1, "default": 1800 },
+          "env": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["layers"],
+        "properties": {
+          "layers": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "allow_fast": { "type": "boolean", "default": false },
+          "require_auditors": { "type": "boolean", "default": false },
+          "require_clean_tree": { "type": "boolean", "default": true }
+        }
+      }
+    },
+    "auditor_groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "screenshot_patterns"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+          "title": { "type": "string", "minLength": 1 },
+          "screenshot_patterns": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "focus_checks": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "mcp_sensors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "optional_exploratory_servers": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "notes": { "type": "string" }
+      }
+    },
+    "convergence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_iterations": { "type": "integer", "minimum": 1, "default": 5 },
+        "fail_on_severities": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+          "default": ["P0", "P1", "P2"]
+        },
+        "require_regression_test_per_bug": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

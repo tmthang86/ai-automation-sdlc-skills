@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import json
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SETUP_SCRIPTS = REPO_ROOT / "skills" / "sdlc-setup" / "scripts"
+sys.path.insert(0, str(SETUP_SCRIPTS))
+
+import wire_agents_md as wam  # noqa: E402
+
+
+class WireAgentsMdTests(unittest.TestCase):
+    def test_fresh_repo_budget_role_guard_and_config_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            res = wam.wire_repo(repo, frameworks=wam.parse_frameworks("all"), project_name="DemoApp")
+            self.assertLessEqual(res["managed_block_bytes"], wam.MAX_MANAGED_BLOCK_BYTES)
+            agents = repo / "AGENTS.md"
+            claude = repo / "CLAUDE.md"
+            cfg = repo / ".sdlc" / "config.json"
+            self.assertTrue(agents.is_file())
+            self.assertTrue(claude.is_symlink())
+            self.assertTrue(cfg.is_file())
+            txt = agents.read_text(encoding="utf-8")
+            self.assertIn("Role Guard", txt)
+            self.assertIn("npx skills add tmthang86/ai-automation-sdlc-skills -g", txt)
+            self.assertEqual(json.loads(cfg.read_text())["enabled"], list(wam.ALL_FRAMEWORKS))
+
+    def test_byte_idempotence_crlf_permissions_incremental_add_and_remove_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            # --remove on an unwired repo MUST be a genuine no-op (creates zero files!)
+            res_noop = wam.wire_repo(repo, remove_all=True)
+            self.assertEqual(res_noop["updated_files"], [])
+            self.assertFalse((repo / "AGENTS.md").exists())
+
+            # Existing CRLF file with text AFTER managed block + custom permissions 0o640
+            agents = repo / "AGENTS.md"
+            agents.write_bytes(b"# Header\r\n\r\n- Keep rule 1.\r\n")
+            agents.chmod(0o640)
+
+            wam.wire_repo(repo, frameworks=["lean-sdlc"])
+            # Append trailing user section AFTER managed block to test exact byte idempotence
+            after_first = agents.read_bytes() + b"\r\n## Footer\r\n\r\n- Keep footer.\r\n"
+            agents.write_bytes(after_first)
+
+            wam.wire_repo(repo, add_frameworks=["product-discovery-loop"])
+            snap1 = agents.read_bytes()
+            self.assertIn(b"\r\n", snap1)
+            self.assertEqual(stat.S_IMODE(agents.stat().st_mode), 0o640)
+            self.assertIn(b"lean-sdlc,product-discovery-loop", snap1)
+
+            # Re-running same command MUST be 100% byte-identical and report changed=False
+            res_idem = wam.wire_repo(repo, add_frameworks=["product-discovery-loop"])
+            self.assertEqual(agents.read_bytes(), snap1)
+            self.assertFalse(res_idem["updated_files"][0]["changed"])
+
+            # Removing one framework preserves the other
+            wam.wire_repo(repo, remove_frameworks=["product-discovery-loop"])
+            self.assertIn(b"frameworks=lean-sdlc ", agents.read_bytes().replace(b"-->", b" -->"))
+            self.assertNotIn(b"product-discovery-loop", agents.read_bytes())
+
+    def test_damaged_markers_fail_closed_without_deleting_user_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            agents = repo / "AGENTS.md"
+            cases = [
+                "<!-- SDLC-SKILLS:START frameworks=lean-sdlc -->\n# USER RULE: never touch prod\n",
+                "<!-- SDLC-SKILLS:END -->\n# USER RULE\n<!-- SDLC-SKILLS:START -->\n",
+                "<!-- SDLC-SKILLS:START -->\n<!-- SDLC-SKILLS:START -->\n<!-- SDLC-SKILLS:END -->\n",
+            ]
+            for raw in cases:
+                agents.write_text(raw, encoding="utf-8")
+                with self.assertRaises(wam.WireError):
+                    wam.wire_repo(repo, frameworks=["lean-sdlc"])
+                # File MUST remain byte-identical!
+                self.assertEqual(agents.read_text(encoding="utf-8"), raw)
+
+    def test_third_file_symlinks_preserved_and_external_or_dangling_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:
+            repo = Path(td)
+            (repo / "docs").mkdir()
+            canonical = repo / "docs" / "agents.md"
+            canonical.write_text("# Shared Rules\n", encoding="utf-8")
+            (repo / "AGENTS.md").symlink_to("docs/agents.md")
+            (repo / "CLAUDE.md").symlink_to("docs/agents.md")
+
+            res = wam.wire_repo(repo, frameworks=["lean-sdlc"])
+            self.assertTrue((repo / "AGENTS.md").is_symlink())
+            self.assertTrue((repo / "CLAUDE.md").is_symlink())
+            self.assertEqual(len(res["updated_files"]), 1)
+            self.assertIn("SDLC-SKILLS:START", canonical.read_text(encoding="utf-8"))
+
+            # Symlink pointing outside repo MUST fail closed!
+            ext = Path(outside_td) / "private.md"
+            ext.write_text("# Secret company rules\n", encoding="utf-8")
+            repo2 = Path(td) / "repo2"
+            repo2.mkdir()
+            (repo2 / "AGENTS.md").symlink_to(ext)
+            with self.assertRaises(wam.WireError):
+                wam.wire_repo(repo2, frameworks=["lean-sdlc"])
+            self.assertTrue((repo2 / "AGENTS.md").is_symlink())
+            self.assertEqual(ext.read_text(encoding="utf-8"), "# Secret company rules\n")
+
+            # Dangling symlink MUST fail closed!
+            repo3 = Path(td) / "repo3"
+            repo3.mkdir()
+            (repo3 / "AGENTS.md").symlink_to("does-not-exist.md")
+            with self.assertRaises(wam.WireError):
+                wam.wire_repo(repo3, frameworks=["lean-sdlc"])
+
+
+if __name__ == "__main__":
+    unittest.main()

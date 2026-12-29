@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DISC_SCRIPTS = REPO_ROOT / "skills" / "product-discovery-loop" / "scripts"
+sys.path.insert(0, str(DISC_SCRIPTS))
+
+import discovery_policy as dp  # noqa: E402
+import gate_common as gc  # noqa: E402
+
+
+def _init_git_repo(repo: Path) -> str:
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    (repo / ".gitignore").write_text(".discovery/state/\n", encoding="utf-8")
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+
+class DiscoveryPolicyAndGateTests(unittest.TestCase):
+    def test_multilingual_policy_host_allowlist_and_http_mutation_guard(self) -> None:
+        cfg = {
+            "environment": {
+                "mode": "staging",
+                "base_url": "http://localhost:3000",
+                "allowed_hosts": ["localhost", "127.0.0.1"],
+            },
+            "deny_list": {
+                "extra_phrases": ["nuke workspace"],
+                "allowed_test_ids": ["safe-theme-toggle"],
+                "allowed_mutation_paths": ["/api/auth/login"],
+            },
+            "budgets": {"max_steps_per_plan": 5},
+        }
+        # Allowed safe labels (including "Display settings" -> must NOT false-match "pay")
+        self.assertTrue(dp.evaluate_action({"op": "click", "name": "Display settings"}, cfg)[0])
+        self.assertTrue(dp.evaluate_action({"op": "click", "name": "", "test_id": "safe-theme-toggle"}, cfg)[0])
+        self.assertTrue(dp.evaluate_action({"op": "goto", "url": "/dashboard"}, cfg)[0])
+
+        # Blocked EN + VI + nameless icon + external host + prod mode
+        for bad_label in ("Delete account", "Pay now", "Buy now", "Transfer funds", "Xóa tài khoản", "Thanh toán", "Đăng xuất", ""):
+            self.assertFalse(dp.evaluate_action({"op": "click", "name": bad_label}, cfg)[0], f"Should block {bad_label!r}")
+
+        self.assertFalse(dp.evaluate_action({"op": "goto", "url": "https://prod.example.com/"}, cfg)[0])
+        self.assertFalse(dp.evaluate_action({"op": "key_nav", "key": "Enter"}, cfg)[0])
+        self.assertTrue(dp.evaluate_action({"op": "key_nav", "key": "Escape"}, cfg)[0])
+
+        # HTTP mutation guard
+        self.assertTrue(dp.evaluate_request("GET", "/api/items", cfg)[0])
+        self.assertTrue(dp.evaluate_request("POST", "/api/auth/login", cfg)[0])
+        self.assertFalse(dp.evaluate_request("POST", "/api/users/wipe", cfg)[0])
+        self.assertFalse(dp.evaluate_request("DELETE", "/api/auth/login", cfg)[0])
+
+        # Production mode forbidden
+        prod_cfg = {**cfg, "environment": {**cfg["environment"], "mode": "production"}}
+        self.assertFalse(dp.check_origin("http://localhost:3000/", prod_cfg)[0])
+
+        # Exported JS policy contains zero Python-only `(?i)` inline groups
+        js_pol = dp.export_js_policy(cfg)
+        self.assertNotIn("(?i)", json.dumps(js_pol))
+
+    def test_gate_fail_closed_dot_watch_paths_reservation_and_recurrence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            sha1 = _init_git_repo(repo)
+            state_file = root / "last_run.json"
+            t0 = 1_700_000_000.0
+
+            # 1. Missing quota without --no-quota-check MUST fail closed (EXIT_FAIL_CLOSED=2)
+            code_mq, res_mq = gc.evaluate_gate(repo=repo, state_file=state_file, now_ts=t0)
+            self.assertEqual(code_mq, gc.EXIT_FAIL_CLOSED)
+            self.assertEqual(res_mq["reason"], "quota_missing_fail_closed")
+
+            # 2. Non-git dir MUST fail closed (never fall into weekly_cadence!)
+            non_git = root / "not_a_repo"
+            non_git.mkdir()
+            code_ng, res_ng = gc.evaluate_gate(repo=non_git, state_file=state_file, no_quota_check=True, now_ts=t0)
+            self.assertEqual(code_ng, gc.EXIT_FAIL_CLOSED)
+            self.assertEqual(res_ng["reason"], "git_unavailable_fail_closed")
+
+            # 3. Corrupt state file MUST fail closed (never reset caps!)
+            state_file.write_text("{corrupt", encoding="utf-8")
+            code_cs, res_cs = gc.evaluate_gate(repo=repo, state_file=state_file, no_quota_check=True, now_ts=t0)
+            self.assertEqual(code_cs, gc.EXIT_FAIL_CLOSED)
+            self.assertEqual(res_cs["reason"], "state_corrupt_fail_closed")
+            state_file.unlink()
+
+            # 4. Locked acquire-run prevents concurrent double-run; finalize-run marks weekly & advances SHA
+            code_a1, res_a1 = gc.acquire_run(repo=repo, state_file=state_file, watch_paths=[".github/"], no_quota_check=True, now_ts=t0)
+            self.assertEqual(code_a1, gc.EXIT_RUN)
+            code_a2, res_a2 = gc.acquire_run(repo=repo, state_file=state_file, watch_paths=[".github/"], no_quota_check=True, now_ts=t0 + 5)
+            self.assertEqual(code_a2, gc.EXIT_SKIP)
+            self.assertEqual(res_a2["reason"], "run_already_active")
+
+            gc.finalize_run(state_file, run_id=res_a1["run_id"], head_sha=sha1, outcome="completed", now_ts=t0 + 60)
+
+            # Next check on clean repo after cooldown -> EXIT_SKIP (true 0-token idle day!)
+            code_idle, res_idle = gc.evaluate_gate(repo=repo, state_file=state_file, watch_paths=[".github/"], no_quota_check=True, now_ts=t0 + 20 * 3600)
+            self.assertEqual(code_idle, gc.EXIT_SKIP)
+            self.assertEqual(res_idle["reason"], "no_delta")
+
+            # 5. Dot-prefixed watch path `.github/` matches reliably (never stripped by lstrip("./")!)
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", ".github/workflows/ci.yml"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "ci change"], check=True)
+            code_dot, res_dot = gc.evaluate_gate(repo=repo, state_file=state_file, watch_paths=[".github/"], no_quota_check=True, now_ts=t0 + 20 * 3600)
+            self.assertEqual(code_dot, gc.EXIT_RUN)
+            self.assertIn(".github/workflows/ci.yml", res_dot["matched_files"])
+
+            # 6. Distinct-run_id recurrence + 30-day expiry + transactional cap + latest Taste Memory
+            inbox = root / "observations.jsonl"
+            decisions = root / "decisions.md"
+            decisions.write_text(
+                "| Date | Topic | Issue | Decision | Reason |\n"
+                "| 2026-12-01 | `enh:a` | #1 | **REJECTED** | No |\n"
+                "| 2026-12-10 | `enh:a` | #2 | APPROVED | Changed mind |\n"
+                "| 2026-12-12 | `enh:b` | #3 | REJECTED (out of scope) | Skip |\n",
+                encoding="utf-8",
+            )
+            obs_rows = [
+                # Two rows in SAME run_id -> recurrence MUST be 1, NOT 2!
+                {"obs_id": "o1", "run_id": "run-1", "ts": gc._iso_utc(t0 - 3600), "category": "bug", "root_cause_key": "bug:same-run"},
+                {"obs_id": "o2", "run_id": "run-1", "ts": gc._iso_utc(t0 - 3500), "category": "bug", "root_cause_key": "bug:same-run"},
+                # Two rows in DISTINCT run_ids -> recurrence MUST be 2!
+                {"obs_id": "o3", "run_id": "run-1", "ts": gc._iso_utc(t0 - 7200), "category": "bug", "root_cause_key": "bug:two-runs"},
+                {"obs_id": "o4", "run_id": "run-2", "ts": gc._iso_utc(t0 - 1800), "category": "bug", "root_cause_key": "bug:two-runs"},
+                # 35-day old held item -> MUST expire!
+                {"obs_id": "o_old", "run_id": "run-0", "ts": gc._iso_utc(t0 - 35 * 86400), "category": "bug", "root_cause_key": "bug:expired"},
+            ]
+            inbox.write_text("\n".join(json.dumps(r) for r in obs_rows) + "\n", encoding="utf-8")
+            summ = gc.summarize_untriaged(inbox, decisions_file=decisions, max_enhancements_per_week=2, now_ts=t0)
+            self.assertEqual(summ["expired_held_count"], 1)
+            by_id = {r["obs_id"]: r for r in summ["untriaged"]}
+            self.assertEqual(by_id["o1"]["recurrence_count"], 1)
+            self.assertEqual(by_id["o4"]["recurrence_count"], 2)
+            # `enh:a` was later APPROVED -> only `enh:b` remains suppressed!
+            self.assertEqual([d["key"] for d in summ["rejected_or_deferred_memory"]], ["enh:b"])
+
+            # Weekly enhancement cap enforced transactionally in mark-triaged
+            with self.assertRaises(ValueError):
+                gc.append_triage_mark(inbox, triaged_obs_ids=["o1"], filed_enhancements=["#1", "#2", "#3"], max_enhancements_per_week=2, now_ts=t0)
+
+    def test_run_discovery_sh_fresh_clone_and_missing_quota_fail_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_git_repo(repo)
+            wrapper = DISC_SCRIPTS / "run_discovery.sh"
+
+            # Missing quota MUST exit non-zero (exit 2), NEVER silently exit 0!
+            r_noq = subprocess.run(["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run"], capture_output=True, text=True)
+            self.assertEqual(r_noq.returncode, 2)
+
+            # Fresh clone (no .discovery/state/ yet) with --no-quota-check succeeds and records run!
+            r1 = subprocess.run(["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run", "--no-quota-check"], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertTrue((repo / ".discovery/state/last_run.json").is_file())
+
+            # Second run immediately skips at 0 tokens (exit 0 with clean skip message)
+            r2 = subprocess.run(["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run", "--no-quota-check"], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("Clean 0-token skip", r2.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

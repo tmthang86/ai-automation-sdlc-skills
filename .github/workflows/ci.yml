@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Check every shell script syntax individually
+        run: |
+          for f in install.sh scripts/sync-shared.sh skills/product-discovery-loop/scripts/run_discovery.sh; do
+            echo "Checking $f"
+            bash -n "$f"
+          done
+      - name: Run full unit, negative-path & suite integrity tests
+        run: python3 -W error -m unittest discover -s tests -v

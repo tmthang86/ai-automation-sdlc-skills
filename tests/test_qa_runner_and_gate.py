@@ -386,6 +386,7 @@ class QaRunnerAndGateTests(unittest.TestCase):
             "timeout -k5 60 docker pull x",
             "sudo -nE docker pull x",
             "git commit -m 'git merge docs' && sudo -i ls",
+            "git log --grep merge | sudo -nuadmin tee f",
         ):
             self.assertEqual(qmg.inspect_merge_commands(safe_cmd), [], f"False positive on safe cmd: {safe_cmd}")
 
@@ -436,6 +437,10 @@ class QaRunnerAndGateTests(unittest.TestCase):
             "echo 'gh pr merge 1 --admin' | sudo -s",
             "echo 'gh pr merge 1 --admin' | sudo -i",
             "echo 'gh pr merge 1 --admin' | sudo -i bash",
+            "echo 'gh pr merge 1 --admin' | sudo -iu root",
+            "echo 'gh pr merge 1 --admin' | sudo -su root",
+            "echo 'gh pr merge 1 --admin' | sudo -sE",
+            "echo 'gh pr merge 1 --admin' | sudo -in",
             "echo 'gh pr merge 1 --admin' | sudo --user=root bash",
             "echo 'gh pr merge 1 --admin' | sudo -nu root bash",
             "echo 'gh pr merge 1 --admin' | time -l bash",

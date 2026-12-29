@@ -408,6 +408,33 @@ class WireAgentsMdTests(unittest.TestCase):
             with self.assertRaises(wam.WireError):
                 wam.wire_repo(r_dir, frameworks=["lean-sdlc"])
 
+    def test_preflight_detects_universal_stacks_and_open_clis(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "PolyglotApp"
+            repo.mkdir()
+            (repo / "App.csproj").write_text("<Project />\n", encoding="utf-8")
+            (repo / "composer.json").write_text("{}\n", encoding="utf-8")
+            (repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\n", encoding="utf-8")
+            (repo / ".gitlab-ci.yml").write_text("stages: [test]\n", encoding="utf-8")
+            fake_home = root / "home"
+            fake_home.mkdir()
+
+            def _fake_which(name: str) -> str | None:
+                return f"/usr/bin/{name}" if name in ("glab", "opencode", "cursor") else None
+
+            info = wam.preflight_repo(
+                repo,
+                home=fake_home,
+                env={},
+                which_fn=_fake_which,
+                extra_app_paths=[],
+                check_gh_auth=False,
+            )
+            for expected in ("App.csproj", "composer.json", "CMakeLists.txt", ".gitlab-ci.yml"):
+                self.assertIn(expected, info["stack_hints"])
+            self.assertEqual(info["harnesses"]["other_clis"], ["glab", "opencode", "cursor"])
+
 
 if __name__ == "__main__":
     unittest.main()

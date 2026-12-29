@@ -52,6 +52,9 @@ Record Product, Target Users & Pricing/Positioning, Stage, North-Star Metric, Co
     "allowed_test_ids": [],
     "allowed_mutation_paths": ["/api/auth/login"]
   },
+  "delivery": {
+    "channel": "github"
+  },
   "budgets": {
     "cooldown_hours": 12,
     "weekly_cadence_days": 7,
@@ -64,7 +67,7 @@ Record Product, Target Users & Pricing/Positioning, Stage, North-Star Metric, Co
 }
 ```
 
-> **Desktop / macOS / Mobile / CLI Apps (No HTTP Server):** Set `"mode": "local"`, `"base_url": "http://127.0.0.1"`, `"allowed_hosts": ["127.0.0.1", "localhost"]`, `"healthcheck_url": ""`, and `"auth": { "strategy": "none", "env_vars": [] }` (replacing `watch_paths` with your real source dirs, e.g., `["Sources/", "App/"]`). Keeping a local loopback `base_url` ensures `discovery_policy.py`'s fail-closed origin validator passes for GUI click/key plans while empty `healthcheck_url` skips HTTP probes.
+> **Desktop / Mobile / CLI / Library Apps (No HTTP Server):** Set `"mode": "local-non-web"` (or `"mode": "local", "target_type": "native" | "cli" | "library"`), `"base_url": ""`, `"allowed_hosts": []`, `"healthcheck_url": ""`, and `"auth": { "strategy": "none", "env_vars": [] }` (replacing `watch_paths` with your real source dirs, e.g., `["Sources/", "cmd/", "crates/", "lib/"]`). `discovery_policy.py` allows local GUI/CLI plans cleanly without any fake loopback URL while STILL failing closed if any action attempts `goto` or an external HTTP call. For repos without GitHub Issues, set `"delivery": { "channel": "local-digest" }` (or `"gitlab"` / `"linear"` / `"agentdesk"`).
 
 ### 3. `.discovery/decisions.md` (Owner Taste Memory)
 Create the 5-column markdown table (`Date | Root Cause / Topic | Issue | Decision | Owner Reason / Rule`).

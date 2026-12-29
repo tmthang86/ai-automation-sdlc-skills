@@ -18,6 +18,8 @@ REPO_URL="${AI_SDLC_SKILLS_REPO_URL:-https://github.com/tmthang86/ai-automation-
 MODE="symlink"
 ACTION="install"
 TARGETS="agents,claude"
+TARGETS_EXPLICIT=0
+CUSTOM_TARGET_DIRS=()
 SELECTED_SKILLS="${ALL_SKILLS}"
 FORCE=0
 DRY_RUN=0
@@ -31,7 +33,9 @@ Options:
   --copy                  Copy skill directories (staged & recoverable swap)
   --only LIST             Comma-separated subset of skills
                           Available: ${ALL_SKILLS}
-  --targets LIST          Comma-separated targets: agents,claude,codex,gemini (default: agents,claude)
+  --targets LIST          Comma-separated presets: agents,claude,codex,gemini (default: agents,claude)
+  --target-dir PATH       Install/uninstall into any custom skills directory (repeatable; e.g., ~/.cursor/skills or ./.skills)
+                          If passed without --targets, installs ONLY into the specified --target-dir path(s)
   --force                 Allow replacing or uninstalling existing unowned directories
   --uninstall             Remove owned installed skills from selected targets
   --dry-run               Print actions without modifying the filesystem
@@ -48,7 +52,10 @@ while [ "$#" -gt 0 ]; do
       SELECTED_SKILLS="$2"; shift 2 ;;
     --targets)
       [ "$#" -ge 2 ] || { echo "Error: --targets requires an argument" >&2; exit 2; }
-      TARGETS="$2"; shift 2 ;;
+      TARGETS="$2"; TARGETS_EXPLICIT=1; shift 2 ;;
+    --target-dir)
+      [ "$#" -ge 2 ] || { echo "Error: --target-dir requires a path argument" >&2; exit 2; }
+      CUSTOM_TARGET_DIRS+=("$2"); shift 2 ;;
     --force) FORCE=1; shift ;;
     --uninstall) ACTION="uninstall"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -85,7 +92,6 @@ resolve_realpath() {
 
 # 1. Validate ALL skills and targets upfront BEFORE cloning or modifying anything.
 IFS=',' read -r -a RAW_SKILLS <<< "$SELECTED_SKILLS"
-IFS=',' read -r -a RAW_TARGETS <<< "$TARGETS"
 
 SKILLS=()
 for raw_s in "${RAW_SKILLS[@]}"; do
@@ -98,18 +104,35 @@ for raw_s in "${RAW_SKILLS[@]}"; do
   SKILLS+=("$s")
 done
 
-TARGET_LIST=()
-for raw_t in "${RAW_TARGETS[@]}"; do
-  t="$(echo "$raw_t" | tr -d '[:space:]')"
-  [ -n "$t" ] || continue
-  if ! target_base_for "$t" >/dev/null; then
-    echo "Error: unknown target '$t' (allowed: agents, claude, codex, gemini)" >&2
-    exit 2
-  fi
-  TARGET_LIST+=("$t")
-done
+DEST_LABELS=()
+DEST_BASES=()
+if [ "${#CUSTOM_TARGET_DIRS[@]}" -eq 0 ] || [ "$TARGETS_EXPLICIT" -eq 1 ]; then
+  IFS=',' read -r -a RAW_TARGETS <<< "$TARGETS"
+  for raw_t in "${RAW_TARGETS[@]}"; do
+    t="$(echo "$raw_t" | tr -d '[:space:]')"
+    [ -n "$t" ] || continue
+    if ! resolved_base="$(target_base_for "$t")"; then
+      echo "Error: unknown target '$t' (allowed: agents, claude, codex, gemini; or use --target-dir PATH)" >&2
+      exit 2
+    fi
+    DEST_LABELS+=("$t")
+    DEST_BASES+=("$resolved_base")
+  done
+fi
 
-if [ "${#SKILLS[@]}" -eq 0 ] || [ "${#TARGET_LIST[@]}" -eq 0 ]; then
+if [ "${#CUSTOM_TARGET_DIRS[@]}" -gt 0 ]; then
+  for raw_dir in "${CUSTOM_TARGET_DIRS[@]}"; do
+    norm_dir="${raw_dir%/}"
+    if [ -z "$raw_dir" ] || [ -z "$norm_dir" ]; then
+      echo "Error: invalid --target-dir '${raw_dir}' (refusing empty or root path)" >&2
+      exit 2
+    fi
+    DEST_LABELS+=("custom:${norm_dir}")
+    DEST_BASES+=("$norm_dir")
+  done
+fi
+
+if [ "${#SKILLS[@]}" -eq 0 ] || [ "${#DEST_BASES[@]}" -eq 0 ]; then
   echo "Error: at least one skill and one target must be specified" >&2
   exit 2
 fi
@@ -177,8 +200,9 @@ is_owned_dest() {
 }
 
 # 4. Pre-flight ownership & self-clobber check across ALL destinations before writing anything.
-for t in "${TARGET_LIST[@]}"; do
-  BASE="$(target_base_for "$t")"
+for idx in "${!DEST_BASES[@]}"; do
+  t="${DEST_LABELS[$idx]}"
+  BASE="${DEST_BASES[$idx]}"
   for s in "${SKILLS[@]}"; do
     DEST="${BASE}/${s}"
     SRC="${SKILLS_ROOT}/${s}"
@@ -215,8 +239,9 @@ run_cmd() {
 }
 
 # 5. Execute validated plan with unique staging & recoverable backup swap for BOTH symlink and --copy.
-for t in "${TARGET_LIST[@]}"; do
-  BASE="$(target_base_for "$t")"
+for idx in "${!DEST_BASES[@]}"; do
+  t="${DEST_LABELS[$idx]}"
+  BASE="${DEST_BASES[$idx]}"
   for s in "${SKILLS[@]}"; do
     DEST="${BASE}/${s}"
     SRC="${SKILLS_ROOT}/${s}"
@@ -308,6 +333,6 @@ if [ "$ACTION" = "install" ]; then
   fi
   echo ""
   echo "Done! Installed (${MODE} mode${REV_NOTE}): ${SKILLS[*]}"
-  echo "Next: open ANY project in Antigravity, Claude Code, Codex CLI, or AgentDesk and say:"
+  echo "Next: open ANY project in your AI coding agent / IDE (e.g., Antigravity, Claude Code, Codex CLI, Cursor, OpenCode, AgentDesk) and say:"
   echo "  \"Run sdlc-setup for this project\""
 fi

@@ -19,11 +19,14 @@
    - Note: `untriaged` already deduplicates `obs_id`, counts recurrence by **distinct `run_id`**, expires held items older than 30 days, and resolves the **latest** owner decision per key in `decisions.md`.
    - If `"untriaged_count": 0`: skip filing issues, write a 3-line *"No new findings"* note to `.discovery/state/latest-digest.md`, and **ensure `finalize-run` still runs** (handled automatically by `run_discovery.sh`, or call `gate_common.py finalize-run` manually so idle/clean days update SHA & cooldown!).
 2. Read `.discovery/PRODUCT_CONTEXT.md` (Core Journeys + Explicit Non-Goals).
-3. Query existing open issues (search by `root_cause_key` or topic so issues beyond the first 100 are never duplicated):
-   ```bash
-   gh issue list --state open --limit 100 --json number,title,labels
-   gh issue list --state open --search "<root_cause_key>" --json number,title,labels
-   ```
+3. Query existing open proposals on your configured `delivery.channel` (search by `root_cause_key` or topic so issues beyond page 1 are never duplicated):
+   - **GitHub (`gh`):**
+     ```bash
+     gh issue list --state open --limit 100 --json number,title,labels
+     gh issue list --state open --search "<root_cause_key>" --json number,title,labels
+     ```
+   - **GitLab (`glab`) / Linear / Jira:** Query open proposals with the matching `discovery:proposed` label or `root_cause_key`.
+   - **Local Digest only (`delivery.channel: "local-digest"`):** Skip external tracker calls and write proposals directly into `.discovery/state/latest-digest.md`.
 
 ---
 

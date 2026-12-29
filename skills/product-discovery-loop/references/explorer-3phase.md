@@ -60,3 +60,11 @@ Inspect 1–2 Contact Sheets (+ any flagged filmstrip) + `step_log.jsonl` + L1/N
 - **Evidence-or-Drop:** Every `bug`/`uiux`/`hygiene` row MUST cite a Contact Sheet `tile_id`, deterministic error, or `path:line` diff regression.
 - Append each confirmed row to `.discovery/state/observations.jsonl` including **`run_id`** (required for distinct-run recurrence counting!), `obs_id`, `ts`, `commit_sha`, `lens`, `category`, `root_cause_key`, `severity`, `title`, `surface`, `matrix`, `summary`, `repro_steps`, `evidence`, `proposed_fix`, `ice`.
 - Advance rotation cursor (`gate_common.py next-slot ... --advance`) and hand off to a **fresh-context** Judge (Mode 2B).
+
+---
+
+## Headless Path — Backend / API / CLI / Library Repos (0 Vision Tokens)
+When `environment.mode == "local-non-web"` or `target_type` is `cli`/`library`/`headless` (or a pure API service with no GUI):
+- **Phase 0:** Skip viewport/theme screenshots; collect changed symbols (`git diff --stat`), recent `qa-engine.json` summary, and public CLI/API surface list.
+- **Phase 1–2:** Run read-only API `GET` / CLI `--help` / dry-run / contract & NFR probes in code (enforcing `discovery_policy.py` on any HTTP requests); skip `contact_sheet.py`.
+- **Phase 3:** Review structured probe logs + diff regressions (`bug`, `hygiene`, and weekly `enhancement` ergonomics) in 1 text-only turn (**0 vision tokens**) and append verified rows with log/`path:line` evidence to `observations.jsonl`.

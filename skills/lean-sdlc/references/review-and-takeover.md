@@ -56,5 +56,5 @@
 
 When working directly in a small repo without a separate Coordinator:
 - Keep the exact same Spec-First commits, `REG-xxx` acceptance tests, and fast local gate in one branch/worktree.
-- For **Normal** or **Sensitive** PRs, NEVER self-approve — invoke an external clean-context reviewer CLI (`codex exec --sandbox read-only` or `claude -p --permission-mode plan` or fresh `agy` subagent without your transcript) before merging!
+- For **Normal** or **Sensitive** PRs, NEVER self-approve — invoke **any** clean-context reviewer without your author transcript (a fresh subagent, another provider/model CLI such as `claude -p --permission-mode plan`, `codex exec --sandbox read-only`, `agy`, OpenCode/Aider/local model CLI, or a human reviewer — never locked to a single vendor) before merging!
 - Apply Round 2+ Takeover only if you spawn a separate isolated worktree for the reviewer; otherwise fix findings in your own branch and invoke a fresh clean-context reviewer for Round N+1.

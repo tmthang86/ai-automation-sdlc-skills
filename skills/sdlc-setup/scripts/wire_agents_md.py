@@ -57,8 +57,21 @@ STACK_MANIFEST_NAMES: Tuple[str, ...] = (
     "pubspec.yaml",
     "Cargo.toml",
     "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
     "go.mod",
     "Makefile",
+    "justfile",
+    "Justfile",
+    "CMakeLists.txt",
+    "meson.build",
+    "build.zig",
+    "composer.json",
+    "mix.exs",
+    "flake.nix",
+    "MODULE.bazel",
+    "WORKSPACE",
+    "main.tf",
     "docker-compose.yml",
     "docker-compose.yaml",
     "compose.yml",
@@ -288,11 +301,14 @@ def detect_host_harnesses(
         except Exception:
             gh_authenticated = False
 
+    other_clis = [cli for cli in ("glab", "opencode", "aider", "cursor", "windsurf") if which(cli)]
+
     return {
         "claude": {"installed": bool(claude_signals), "signals": claude_signals},
         "codex": {"installed": bool(codex_signals), "signals": codex_signals},
         "antigravity": {"installed": bool(agy_signals), "signals": agy_signals},
         "gh": {"installed": gh_installed, "authenticated": gh_authenticated},
+        "other_clis": other_clis,
     }
 
 
@@ -589,10 +605,15 @@ def preflight_repo(
         if fname in entry_set:
             stack_hints.append(fname)
     for name in scan["entries"]:
-        if name.endswith(".xcodeproj") or name.endswith(".xcworkspace"):
+        if name.endswith((".xcodeproj", ".xcworkspace", ".csproj", ".sln")):
             stack_hints.append(name)
     if (repo_real / ".github" / "workflows").is_dir():
         stack_hints.append(".github/workflows/")
+    for ci_file in (".gitlab-ci.yml", "bitbucket-pipelines.yml", "azure-pipelines.yml"):
+        if (repo_real / ci_file).is_file():
+            stack_hints.append(ci_file)
+    if (repo_real / ".circleci").is_dir():
+        stack_hints.append(".circleci/")
 
     qa_manifest_rel = "qa-engine.json"
     if isinstance(existing_cfg, dict) and isinstance(existing_cfg.get("configs"), dict):

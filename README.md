@@ -1,6 +1,6 @@
 # AI Automation SDLC Skills Suite (`ai-automation-sdlc-skills`)
 
-A composable, hardened, low-token Agent Skills suite for **Antigravity**, **Claude Code**, **Codex CLI**, and **AgentDesk** — using **Python 3.9+ stdlib only** (zero pip dependencies; automatically accelerates image decoding when Pillow is installed).
+A composable, hardened, low-token Agent Skills suite for **any language, framework, model provider, or AI coding agent** (Antigravity, Claude Code, Codex CLI, Cursor, Windsurf, OpenCode, AgentDesk, local/custom CLIs — zero vendor lock-in) — using **Python 3.9+ stdlib only** (zero pip dependencies; automatically accelerates image decoding when Pillow is installed).
 
 ---
 
@@ -45,7 +45,7 @@ Open **any** project repository in Antigravity, Claude Code, Codex CLI, or Agent
 | **`lean-sdlc`** | **Build & Merge Code:** 1 task = 1 outcome/worktree, Spec-First, selective One Strong Design Pass, `REG-xxx` Zero-Repeat-Bug, Risk-Tiered Clean-Context Cross-Model Review (control files = Sensitive), **Round 2+ Bounded Reviewer Takeover**, **Wave Batch CI** with `patch-id` carry-over | Every feature, fix, PR, review, wave | **Yes** (worktree + PR) |
 | **`zero-touch-qa`** | **Hard Technical QA Gate:** `qa-engine.json` profiles (`starter/fast/merge/release`), L1 UI/API invariants, L2 seeded monkey fuzzer, NFR leak/CWV/CPU gate, L3 isolated E2E, L4 Specialist Vision Auditors with exact-dedup area-averaged Contact Sheets, strict Codex schemas, commit/run-pinned Merge Gate & per-harness PreToolUse hooks | Pre-merge, nightly, pre-release | **Yes** (or `audit-only`) |
 | **`product-discovery-loop`** | **Continuous Discovery & Proposals:** Layer-0 fail-closed gate with flock lock & run reservation, 3-phase Visual Explorer + multilingual EN/VI code-enforced `discovery_policy.py` (host allowlist + non-GET guard + nameless-control deny), clean-context Anti-Spam Judge (distinct-run recurrence `>= 2`, max 3 enhancements/week) + Owner Taste Memory | Daily / post-staging / weekly | **No** (read-only proposals) |
-| **`virtual-customer-lab`** | **Blind Buying Persona Council:** 2-phase blind testing (freeze score & `BUY_NOW / LEAN_BUY / WAIT_FOR_FIX / WONT_BUY` before verifying prior fixes) on real release artifacts in isolated Realistic Customer Worlds + deterministic `customer_lab_gate.py` roster/evidence gate | Before Release Candidate / milestones | **No** (blind GUI-only) |
+| **`virtual-customer-lab`** | **Low-Token Blind Buying Persona Council (v2.2):** Fail-closed Layer-0 0-token preflight (`lab_preflight.py`), State-Compressed Observation Loop + Contact Sheets + dead-click sensor, code-locked 2-phase blindness (freeze score & `BUY_NOW / LEAN_BUY / WAIT_FOR_FIX / WONT_BUY` before Phase B fix verification), explicit `full` vs `delta` RC modes & deterministic `customer_lab_gate.py` | Before Release Candidate / milestones | **No** (blind user-surface only) |
 
 ---
 
@@ -57,9 +57,10 @@ Pass any flag to the same `curl` installer via `bash -s -- <flags>`:
 # Preview actions without touching the filesystem
 curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --dry-run
 
-# Install/upgrade a subset of skills or extra targets (agents, claude, codex, gemini)
+# Install/upgrade a subset of skills, extra presets, or any custom IDE/project skills directory
 curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --only sdlc-setup,lean-sdlc,product-discovery-loop
 curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --targets agents,claude,codex,gemini
+curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --target-dir ~/.cursor/skills --target-dir ./.skills
 
 # Uninstall owned skills cleanly
 curl -fsSL https://raw.githubusercontent.com/tmthang86/ai-automation-sdlc-skills/main/install.sh | bash -s -- --uninstall

@@ -9,7 +9,25 @@
     "project": { "type": "string", "minLength": 1 },
     "platform": {
       "type": "string",
-      "enum": ["web", "ios", "android", "macos-appkit", "macos-swiftui", "desktop", "electron", "flutter", "cli-api"]
+      "enum": [
+        "web",
+        "ios",
+        "android",
+        "react-native",
+        "macos-appkit",
+        "macos-swiftui",
+        "windows",
+        "linux",
+        "desktop",
+        "electron",
+        "tauri",
+        "flutter",
+        "cli-api",
+        "backend-api",
+        "library",
+        "data-ml",
+        "custom"
+      ]
     },
     "report_dir": { "type": "string", "default": "dist/qa-reports" },
     "screenshot_globs": {

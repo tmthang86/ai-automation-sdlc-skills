@@ -69,7 +69,7 @@ class SuiteIntegrityTests(unittest.TestCase):
 
     def test_shared_modules_byte_identical_across_all_skills(self) -> None:
         cs_canon = (REPO_ROOT / "shared" / "contact_sheet.py").read_bytes()
-        for name in ("zero-touch-qa", "product-discovery-loop"):
+        for name in ("zero-touch-qa", "product-discovery-loop", "virtual-customer-lab"):
             self.assertEqual(cs_canon, (SKILLS_ROOT / name / "scripts" / "contact_sheet.py").read_bytes())
 
         env_canon = (REPO_ROOT / "shared" / "run_envelope.py").read_bytes()
@@ -173,6 +173,35 @@ class SuiteIntegrityTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertFalse((fake_home / ".agents/skills/sdlc-setup").exists())
+
+            # 7. Vendor-neutral `--target-dir` installs ONLY into custom path, refuses '/', and supports clean uninstall!
+            r_root = subprocess.run(
+                ["bash", str(INSTALL_SH), "--target-dir", "/"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_root.returncode, 0)
+
+            custom_dir = fake_home / ".cursor" / "skills"
+            subprocess.run(
+                ["bash", str(INSTALL_SH), "--copy", "--only", "lean-sdlc,virtual-customer-lab", "--target-dir", str(custom_dir)],
+                env=env,
+                check=True,
+                capture_output=True,
+            )
+            self.assertTrue((custom_dir / "lean-sdlc" / "SKILL.md").is_file())
+            self.assertTrue((custom_dir / "virtual-customer-lab" / ".ai-automation-sdlc-skills-owner").is_file())
+            # Must NOT touch default ~/.agents or ~/.claude when only --target-dir was passed!
+            self.assertFalse((fake_home / ".agents/skills/virtual-customer-lab").exists())
+            subprocess.run(
+                ["bash", str(INSTALL_SH), "--uninstall", "--only", "lean-sdlc,virtual-customer-lab", "--target-dir", str(custom_dir)],
+                env=env,
+                check=True,
+                capture_output=True,
+            )
+            self.assertFalse((custom_dir / "lean-sdlc").exists())
+            self.assertFalse((custom_dir / "virtual-customer-lab").exists())
 
 
 if __name__ == "__main__":

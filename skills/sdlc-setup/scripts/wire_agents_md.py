@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Fail-closed, symlink-safe, byte-idempotent AGENTS.md / CLAUDE.md + .sdlc/config.json
-wirer for `sdlc-setup` (Python 3.9+ stdlib, zero external dependencies).
+wirer & preflight inspector for `sdlc-setup` (Python 3.9+ stdlib, zero external deps).
 
 Hardening guarantees:
+  - `--preflight`: zero-mutation survey of host harnesses (Claude/Codex/AGY/gh),
+    exact-case instruction files, git HEAD/remote status, sibling skills, and
+    existing framework configs.
+  - Exact filename casing scan via `os.listdir`: fails closed on wrong-case
+    `agents.md`/`claude.md` (prevents silent macOS APFS vs Linux/CI mismatch).
   - Broad damaged-marker detection: rejects ANY malformed, nested, duplicate,
     orphan, or reversed `SDLC-SKILLS` marker comment before mutating any file.
   - Resolves ALL target paths (AGENTS.md, CLAUDE.md, .sdlc, .sdlc/config.json)
     via realpath BEFORE any mutation; rejects symlink loops, dangling links,
-    target collisions, and external targets outside repo root (unless
-    --allow-external-target). Never replaces any symlink with a regular copy.
+    non-regular targets, target collisions, and external targets outside repo
+    root (unless --allow-external-target). Never replaces a symlink with a copy.
   - Validates and prepares `.sdlc/config.json` in memory BEFORE writing any file
-    (corrupt JSON fails closed with exit 2 and zero partial writes!).
+    (preserves custom config paths; corrupt JSON fails closed with exit 2).
   - Byte-for-byte idempotent: preserves CRLF/LF, POSIX file modes, surrounding
     text, and existing project name; skips unchanged writes; `--remove` on an
     unwired repo is a genuine no-op.
@@ -22,17 +27,46 @@ import argparse
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ALL_FRAMEWORKS: Tuple[str, ...] = (
     "lean-sdlc",
     "zero-touch-qa",
     "product-discovery-loop",
     "virtual-customer-lab",
+)
+
+VALID_SYMLINK_MODES: Tuple[str, ...] = ("always", "auto", "never")
+
+FRAMEWORK_CONFIG_DEFAULTS: Dict[str, Tuple[str, str]] = {
+    "lean-sdlc": ("register", "REGISTER.md"),
+    "zero-touch-qa": ("qa_manifest", "qa-engine.json"),
+    "product-discovery-loop": ("discovery_config", ".discovery/surface-map.json"),
+    "virtual-customer-lab": ("customer_lab_dir", ".customer-lab"),
+}
+
+STACK_MANIFEST_NAMES: Tuple[str, ...] = (
+    "package.json",
+    "Package.swift",
+    "pubspec.yaml",
+    "Cargo.toml",
+    "pyproject.toml",
+    "go.mod",
+    "Makefile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+    "Gemfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
 )
 
 # Strict valid marker patterns MUST occupy their own lines!
@@ -191,6 +225,113 @@ def _atomic_write_text_preserving_meta(path: Path, text: str) -> None:
         raise
 
 
+def detect_host_harnesses(
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    extra_app_paths: Optional[Sequence[Path]] = None,
+    check_gh_auth: bool = False,
+) -> Dict[str, Any]:
+    """Detect installed agent harnesses and GitHub CLI on this host (pure stdlib)."""
+    home_dir = home if home is not None else Path.home()
+    env_map = env if env is not None else os.environ
+    which = which_fn if which_fn is not None else shutil.which
+
+    claude_signals: List[str] = []
+    if which("claude"):
+        claude_signals.append("cli:claude")
+    if (home_dir / ".claude").is_dir():
+        claude_signals.append("dir:~/.claude")
+    if (home_dir / ".claude.json").is_file():
+        claude_signals.append("file:~/.claude.json")
+    for env_key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR"):
+        if str(env_map.get(env_key) or "").strip():
+            claude_signals.append(f"env:{env_key}")
+    app_paths: Sequence[Path]
+    if extra_app_paths is not None:
+        app_paths = extra_app_paths
+    elif sys.platform == "darwin":
+        app_paths = (Path("/Applications/Claude.app"), home_dir / "Applications" / "Claude.app")
+    else:
+        app_paths = ()
+    for app_p in app_paths:
+        if app_p.exists():
+            claude_signals.append(f"app:{app_p.name}")
+
+    codex_signals: List[str] = []
+    if which("codex"):
+        codex_signals.append("cli:codex")
+    if (home_dir / ".codex").is_dir():
+        codex_signals.append("dir:~/.codex")
+
+    agy_signals: List[str] = []
+    if which("agy"):
+        agy_signals.append("cli:agy")
+    if (home_dir / ".agents").is_dir():
+        agy_signals.append("dir:~/.agents")
+    if (home_dir / ".gemini" / "antigravity").is_dir():
+        agy_signals.append("dir:~/.gemini/antigravity")
+
+    gh_path = which("gh")
+    gh_installed = bool(gh_path)
+    gh_authenticated: Optional[bool] = None
+    if gh_path and check_gh_auth:
+        try:
+            res = subprocess.run(
+                [gh_path, "auth", "status"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            gh_authenticated = res.returncode == 0
+        except Exception:
+            gh_authenticated = False
+
+    return {
+        "claude": {"installed": bool(claude_signals), "signals": claude_signals},
+        "codex": {"installed": bool(codex_signals), "signals": codex_signals},
+        "antigravity": {"installed": bool(agy_signals), "signals": agy_signals},
+        "gh": {"installed": gh_installed, "authenticated": gh_authenticated},
+    }
+
+
+def _scan_repo_root_entries(repo_real: Path) -> Dict[str, Any]:
+    """Inspect exact directory entry names via os.listdir (catches wrong-case names on macOS APFS!)."""
+    try:
+        entries = sorted(os.listdir(repo_real))
+    except OSError as exc:
+        raise WireError(f"Unable to list repository root {repo_real}: {exc}") from exc
+
+    entry_set = set(entries)
+    case_mismatches: List[Dict[str, str]] = []
+    override_mismatches: List[Dict[str, str]] = []
+
+    for name in entries:
+        low = name.lower()
+        if low == "agents.md" and name != "AGENTS.md":
+            case_mismatches.append(
+                {"found": name, "expected": "AGENTS.md", "fix_cmd": f"git mv -f {name} AGENTS.md"}
+            )
+        elif low == "claude.md" and name != "CLAUDE.md":
+            case_mismatches.append(
+                {"found": name, "expected": "CLAUDE.md", "fix_cmd": f"git mv -f {name} CLAUDE.md"}
+            )
+        elif low == "agents.override.md" and name != "AGENTS.override.md":
+            override_mismatches.append(
+                {"found": name, "expected": "AGENTS.override.md", "fix_cmd": f"git mv -f {name} AGENTS.override.md"}
+            )
+
+    return {
+        "entries": entries,
+        "agents_present": "AGENTS.md" in entry_set,
+        "claude_present": "CLAUDE.md" in entry_set,
+        "override_present": "AGENTS.override.md" in entry_set,
+        "case_mismatches": case_mismatches,
+        "override_mismatches": override_mismatches,
+    }
+
+
 def _resolve_target_safe(path: Path, repo_real: Path, *, allow_external: bool) -> Path:
     """Resolve symlink safely; reject symlink loops, dangling links, and external paths."""
     if path.is_symlink():
@@ -234,6 +375,14 @@ def _resolve_and_load_config(
             raise WireError(f"Corrupt .sdlc/config.json ({real_cfg}): {exc}") from exc
         if not isinstance(parsed, dict):
             raise WireError(f".sdlc/config.json must contain a JSON object: {real_cfg}")
+        if "enabled" in parsed:
+            en = parsed["enabled"]
+            if not isinstance(en, list) or not all(isinstance(x, str) and x in ALL_FRAMEWORKS for x in en):
+                raise WireError(
+                    f"Corrupt .sdlc/config.json ({real_cfg}): 'enabled' must be an array of valid frameworks {list(ALL_FRAMEWORKS)}"
+                )
+        if "configs" in parsed and not isinstance(parsed["configs"], dict):
+            raise WireError(f"Corrupt .sdlc/config.json ({real_cfg}): 'configs' must be a JSON object")
         return real_cfg, parsed
 
     return cfg_link, None
@@ -265,15 +414,239 @@ def _prepare_config_json(
     elif "project" not in new_cfg:
         new_cfg["project"] = repo_name
     new_cfg["enabled"] = frameworks
-    configs: Dict[str, str] = {}
-    if "zero-touch-qa" in frameworks:
-        configs["qa_manifest"] = "qa-engine.json"
-    if "product-discovery-loop" in frameworks:
-        configs["discovery_config"] = ".discovery/surface-map.json"
-    if "virtual-customer-lab" in frameworks:
-        configs["customer_lab_dir"] = ".customer-lab"
+
+    prev_configs = existing_cfg.get("configs") if existing_cfg and isinstance(existing_cfg.get("configs"), dict) else {}
+    configs: Dict[str, Any] = dict(prev_configs)
+    for fw, (cfg_key, default_val) in FRAMEWORK_CONFIG_DEFAULTS.items():
+        if fw in frameworks:
+            existing_val = configs.get(cfg_key)
+            if not isinstance(existing_val, str) or not existing_val.strip():
+                configs[cfg_key] = default_val
+        else:
+            configs.pop(cfg_key, None)
     new_cfg["configs"] = configs
     return new_cfg
+
+
+def _inspect_instruction_entry(
+    path: Path, present: bool, repo_real: Path, *, allow_external: bool
+) -> Dict[str, Any]:
+    if not present:
+        return {"present": False, "is_symlink": False, "symlink_target": None, "resolved": None, "valid": True, "error": None}
+    is_sym = path.is_symlink()
+    raw_target = os.readlink(path) if is_sym else None
+    try:
+        real = _resolve_target_safe(path, repo_real, allow_external=allow_external)
+        if not real.is_file():
+            return {
+                "present": True,
+                "is_symlink": is_sym,
+                "symlink_target": raw_target,
+                "resolved": str(real),
+                "valid": False,
+                "error": f"Path is not a regular file: {real}",
+            }
+        return {
+            "present": True,
+            "is_symlink": is_sym,
+            "symlink_target": raw_target,
+            "resolved": str(real),
+            "valid": True,
+            "error": None,
+        }
+    except WireError as exc:
+        return {
+            "present": True,
+            "is_symlink": is_sym,
+            "symlink_target": raw_target,
+            "resolved": None,
+            "valid": False,
+            "error": str(exc),
+        }
+
+
+def _inspect_git_repo(repo_real: Path) -> Dict[str, Any]:
+    def _run(args: List[str]) -> Tuple[int, str]:
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(repo_real), *args],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return res.returncode, res.stdout.strip()
+        except Exception:
+            return 1, ""
+
+    rc_top, _ = _run(["rev-parse", "--is-inside-work-tree"])
+    if rc_top != 0:
+        return {
+            "is_repo": False,
+            "has_commits": False,
+            "head_sha": "",
+            "branch": "",
+            "has_remote": False,
+            "remote_is_github": False,
+        }
+
+    rc_head, head_sha = _run(["rev-parse", "--verify", "HEAD^{commit}"])
+    _, branch = _run(["symbolic-ref", "--short", "HEAD"])
+    rc_rem, rem_out = _run(["remote", "-v"])
+    has_remote = rc_rem == 0 and bool(rem_out)
+    remote_is_github = "github.com" in rem_out.lower() if has_remote else False
+    return {
+        "is_repo": True,
+        "has_commits": rc_head == 0 and bool(head_sha),
+        "head_sha": head_sha if rc_head == 0 else "",
+        "branch": branch,
+        "has_remote": has_remote,
+        "remote_is_github": remote_is_github,
+    }
+
+
+def preflight_repo(
+    repo: Path,
+    *,
+    allow_external_target: bool = False,
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    extra_app_paths: Optional[Sequence[Path]] = None,
+    check_gh_auth: bool = True,
+    skills_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Zero-mutation survey of host harnesses, instruction files, git, sibling skills, and stack."""
+    if not repo.exists() or not repo.is_dir():
+        raise WireError(f"Repository path does not exist or is not a directory: {repo}")
+    repo_real = Path(os.path.realpath(str(repo)))
+    scan = _scan_repo_root_entries(repo_real)
+    harnesses = detect_host_harnesses(
+        home=home,
+        env=env,
+        which_fn=which_fn,
+        extra_app_paths=extra_app_paths,
+        check_gh_auth=check_gh_auth,
+    )
+
+    agents_info = _inspect_instruction_entry(
+        repo_real / "AGENTS.md", scan["agents_present"], repo_real, allow_external=allow_external_target
+    )
+    claude_info = _inspect_instruction_entry(
+        repo_real / "CLAUDE.md", scan["claude_present"], repo_real, allow_external=allow_external_target
+    )
+
+    symlinked_together = False
+    separate_files = False
+    if agents_info["present"] and claude_info["present"] and agents_info["resolved"] and claude_info["resolved"]:
+        if agents_info["resolved"] == claude_info["resolved"]:
+            symlinked_together = agents_info["is_symlink"] or claude_info["is_symlink"]
+        else:
+            separate_files = True
+
+    setup_skill_dir = Path(__file__).resolve().parent.parent
+    eff_skills_root = skills_root if skills_root is not None else setup_skill_dir.parent
+    present_siblings: List[str] = []
+    missing_siblings: List[str] = []
+    for fw in ALL_FRAMEWORKS:
+        if (eff_skills_root / fw / "SKILL.md").is_file():
+            present_siblings.append(fw)
+        else:
+            missing_siblings.append(fw)
+
+    cfg_exists = (repo_real / ".sdlc" / "config.json").exists() or (repo_real / ".sdlc" / "config.json").is_symlink()
+    cfg_valid = True
+    cfg_error: Optional[str] = None
+    existing_cfg: Optional[Dict[str, Any]] = None
+    try:
+        _, existing_cfg = _resolve_and_load_config(repo_real, allow_external=allow_external_target)
+    except WireError as exc:
+        cfg_valid = False
+        cfg_error = str(exc)
+
+    git_info = _inspect_git_repo(repo_real)
+
+    stack_hints: List[str] = []
+    entry_set = set(scan["entries"])
+    for fname in STACK_MANIFEST_NAMES:
+        if fname in entry_set:
+            stack_hints.append(fname)
+    for name in scan["entries"]:
+        if name.endswith(".xcodeproj") or name.endswith(".xcworkspace"):
+            stack_hints.append(name)
+    if (repo_real / ".github" / "workflows").is_dir():
+        stack_hints.append(".github/workflows/")
+
+    artifacts = {
+        "register_md": (repo_real / "REGISTER.md").is_file(),
+        "qa_engine_json": (repo_real / "qa-engine.json").is_file(),
+        "discovery_surface_map": (repo_real / ".discovery" / "surface-map.json").is_file(),
+        "discovery_product_context": (repo_real / ".discovery" / "PRODUCT_CONTEXT.md").is_file(),
+        "customer_lab_personas": (repo_real / ".customer-lab" / "personas.json").is_file(),
+        "antigravity_hooks": (repo_real / ".agents" / "hooks.json").is_file(),
+        "claude_settings": (repo_real / ".claude" / "settings.json").is_file(),
+    }
+
+    warnings: List[str] = []
+    for mm in scan["case_mismatches"]:
+        warnings.append(
+            f"Wrong-case instruction file '{mm['found']}' (expected '{mm['expected']}'); fix with `{mm['fix_cmd']}`."
+        )
+    if separate_files:
+        warnings.append(
+            "Both AGENTS.md and CLAUDE.md exist as separate regular files (not symlinked); consider consolidating to avoid drift."
+        )
+    if scan["override_present"]:
+        warnings.append("AGENTS.override.md exists and takes precedence over AGENTS.md in Codex CLI.")
+    if not agents_info["valid"] and agents_info["error"]:
+        warnings.append(agents_info["error"])
+    if not claude_info["valid"] and claude_info["error"]:
+        warnings.append(claude_info["error"])
+    if missing_siblings:
+        warnings.append(
+            f"Missing sibling skills beside sdlc-setup: {', '.join(missing_siblings)} "
+            "(install full suite via `./install.sh` or `npx skills add tmthang86/ai-automation-sdlc-skills -g`)."
+        )
+    if not cfg_valid and cfg_error:
+        warnings.append(cfg_error)
+    if not git_info["is_repo"]:
+        warnings.append("Not a git repository yet; initialize git + initial commit before running commit-pinned QA/Discovery gates.")
+    elif not git_info["has_commits"]:
+        warnings.append("Git repository has 0 commits (no HEAD); create an initial commit before running QA/Discovery gates.")
+
+    project_suggestion = (
+        str(existing_cfg.get("project") or "") if isinstance(existing_cfg, dict) else ""
+    ) or repo_real.name
+
+    return {
+        "repo": str(repo_real),
+        "project_name_suggestion": project_suggestion,
+        "harnesses": harnesses,
+        "instruction_files": {
+            "agents_md": agents_info,
+            "claude_md": claude_info,
+            "symlinked_together": symlinked_together,
+            "separate_files": separate_files,
+            "case_mismatches": scan["case_mismatches"],
+            "agents_override_md": scan["override_present"],
+            "recommended_symlink_mode": "always",
+        },
+        "git": git_info,
+        "sibling_skills": {
+            "setup_skill_dir": str(setup_skill_dir),
+            "skills_root": str(eff_skills_root),
+            "present": present_siblings,
+            "missing": missing_siblings,
+        },
+        "existing_frameworks": {
+            "config_exists": cfg_exists,
+            "config_valid": cfg_valid,
+            "config_error": cfg_error,
+            "enabled": list(existing_cfg.get("enabled") or []) if isinstance(existing_cfg, dict) else [],
+            "artifacts": artifacts,
+        },
+        "stack_hints": stack_hints,
+        "warnings": warnings,
+    }
 
 
 def wire_repo(
@@ -285,15 +658,51 @@ def wire_repo(
     project_name: str = "",
     remove_all: bool = False,
     create_symlink: bool = True,
+    symlink_mode: Optional[str] = None,
+    claude_detected: Optional[bool] = None,
     allow_external_target: bool = False,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
+    if not repo.exists() or not repo.is_dir():
+        raise WireError(f"Repository path does not exist or is not a directory: {repo}")
+
+    # Validate mutually exclusive mode options upfront (zero disk mutation on error!).
+    if remove_all and (frameworks or add_frameworks or remove_frameworks):
+        raise WireError("Conflicting options: --remove cannot be combined with --frameworks, --add, or --remove-framework")
+    if frameworks and (add_frameworks or remove_frameworks):
+        raise WireError("Conflicting options: --frameworks cannot be combined with --add or --remove-framework")
+
+    if symlink_mode is not None:
+        if symlink_mode not in VALID_SYMLINK_MODES:
+            raise WireError(f"Invalid symlink_mode {symlink_mode!r}; allowed: {', '.join(VALID_SYMLINK_MODES)}")
+        if not create_symlink and symlink_mode != "never":
+            raise WireError(f"Conflicting options: --no-symlink cannot be combined with --symlink-mode {symlink_mode}")
+        eff_symlink_mode = symlink_mode
+    else:
+        eff_symlink_mode = "always" if create_symlink else "never"
+
+    eff_claude_detected = (
+        claude_detected
+        if claude_detected is not None
+        else bool(detect_host_harnesses(check_gh_auth=False)["claude"]["installed"])
+    )
+
     repo_real = Path(os.path.realpath(str(repo)))
+    scan = _scan_repo_root_entries(repo_real)
+    if scan["case_mismatches"]:
+        details = "; ".join(
+            f"{m['found']} -> expected {m['expected']} (`{m['fix_cmd']}`)" for m in scan["case_mismatches"]
+        )
+        raise WireError(
+            f"Wrong-case instruction filename(s) detected in {repo_real}: {details}. "
+            "Claude Code / Linux / CI require exact uppercase AGENTS.md and CLAUDE.md. Rename before wiring."
+        )
+
     agents_md = repo_real / "AGENTS.md"
     claude_md = repo_real / "CLAUDE.md"
 
-    agents_present = agents_md.exists() or agents_md.is_symlink()
-    claude_present = claude_md.exists() or claude_md.is_symlink()
+    agents_present = scan["agents_present"]
+    claude_present = scan["claude_present"]
 
     # Stage 1: Validate ALL instruction AND config targets upfront (zero disk mutation on error!).
     real_cfg_path, existing_cfg = _resolve_and_load_config(repo_real, allow_external=allow_external_target)
@@ -304,22 +713,31 @@ def wire_repo(
 
     def _add_target(p: Path) -> None:
         real = _resolve_target_safe(p, repo_real, allow_external=allow_external_target)
+        if real.exists() and not real.is_file():
+            raise WireError(f"Instruction path is not a regular file: {real}")
         if real == real_cfg_path:
             raise WireError(f"Target collision: {p} resolves to config file {real_cfg_path}")
         if real not in seen_real:
             seen_real.add(real)
             canonical_targets.append(real)
 
+    should_create_claude_symlink = eff_symlink_mode == "always" or (
+        eff_symlink_mode == "auto" and eff_claude_detected
+    )
+    should_create_agents_symlink = eff_symlink_mode in ("always", "auto")
+
+    separate_regular_files = False
     if agents_present and claude_present:
         _add_target(agents_md)
         _add_target(claude_md)
+        separate_regular_files = len(seen_real) > 1
     elif claude_present and not agents_present:
         _add_target(claude_md)
-        if create_symlink and not remove_all:
+        if should_create_agents_symlink and not remove_all:
             pending_symlink = (agents_md, "CLAUDE.md")
     elif agents_present and not claude_present:
         _add_target(agents_md)
-        if create_symlink and not remove_all:
+        if should_create_claude_symlink and not remove_all:
             pending_symlink = (claude_md, "AGENTS.md")
     else:
         if remove_all and existing_cfg is None:
@@ -329,13 +747,16 @@ def wire_repo(
                 "frameworks": [],
                 "managed_block_bytes": 0,
                 "dry_run": dry_run,
+                "claude_detected": eff_claude_detected,
+                "symlink_mode": eff_symlink_mode,
                 "symlink_action": "unchanged",
+                "config_file": {"path": str(real_cfg_path), "changed": False},
                 "updated_files": [],
                 "warnings": [],
             }
         if not remove_all:
             canonical_targets.append(agents_md)
-            if create_symlink:
+            if should_create_claude_symlink:
                 pending_symlink = (claude_md, "AGENTS.md")
 
     # Stage 2: Resolve final framework list and a SINGLE effective project name (ensuring 1st-run byte idempotence!).
@@ -372,15 +793,23 @@ def wire_repo(
         planned_writes.append((tgt, old_text, new_text))
 
     cfg_text_new: Optional[str] = None
+    cfg_changed = False
     if not remove_all or existing_cfg is not None:
         cfg_obj = _prepare_config_json(existing_cfg, final_fws, project_name=effective_project, repo_name=repo_real.name)
         cfg_text_new = json.dumps(cfg_obj, ensure_ascii=False, indent=2) + "\n"
+        old_cfg_bytes = real_cfg_path.read_bytes() if real_cfg_path.exists() else b""
+        cfg_changed = old_cfg_bytes != cfg_text_new.encode("utf-8")
 
     # Stage 4: Commit validated writes atomically; create partner symlink last.
     updated_files: List[Dict[str, Any]] = []
     warnings: List[str] = []
-    if (repo_real / "AGENTS.override.md").exists():
+    if scan["override_present"]:
         warnings.append("AGENTS.override.md exists and takes precedence over AGENTS.md in Codex CLI.")
+    if separate_regular_files:
+        warnings.append(
+            "Both AGENTS.md and CLAUDE.md exist as separate regular files (not symlinked); "
+            "both were updated, but consider consolidating into AGENTS.md + CLAUDE.md -> AGENTS.md symlink to avoid drift."
+        )
 
     for tgt, old_text, new_text in planned_writes:
         changed = old_text != new_text
@@ -394,10 +823,8 @@ def wire_repo(
             )
         updated_files.append({"path": str(tgt), "changed": changed, "bytes": byte_len, "lines": line_cnt})
 
-    if cfg_text_new is not None and not dry_run:
-        old_cfg_txt = real_cfg_path.read_text(encoding="utf-8") if real_cfg_path.exists() else ""
-        if old_cfg_txt != cfg_text_new:
-            _atomic_write_text_preserving_meta(real_cfg_path, cfg_text_new)
+    if cfg_text_new is not None and cfg_changed and not dry_run:
+        _atomic_write_text_preserving_meta(real_cfg_path, cfg_text_new)
 
     symlink_action = "unchanged"
     if pending_symlink is not None and not remove_all:
@@ -412,43 +839,75 @@ def wire_repo(
         "frameworks": final_fws,
         "managed_block_bytes": len(block.encode("utf-8")),
         "dry_run": dry_run,
+        "claude_detected": eff_claude_detected,
+        "symlink_mode": eff_symlink_mode,
         "symlink_action": symlink_action,
+        "config_file": {"path": str(real_cfg_path), "changed": cfg_changed},
         "updated_files": updated_files,
         "warnings": warnings,
     }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Safely wire SDLC skills into AGENTS.md / CLAUDE.md + .sdlc/config.json")
+    parser = argparse.ArgumentParser(
+        description="Preflight survey and safely wire SDLC skills into AGENTS.md / CLAUDE.md + .sdlc/config.json"
+    )
     parser.add_argument("--repo", type=Path, default=Path("."))
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Read-only survey of host harnesses (Claude/Codex/AGY/gh), instruction files, git, sibling skills, and stack",
+    )
     parser.add_argument("--frameworks", default="", help="Replace enabled set: comma-separated list or 'all'")
     parser.add_argument("--add", default="", help="Incrementally add frameworks without unwiring existing ones")
     parser.add_argument("--remove-framework", default="", help="Remove specific framework(s) from enabled set")
     parser.add_argument("--project-name", default="")
     parser.add_argument("--remove", action="store_true", help="Remove the managed SDLC-SKILLS block cleanly")
-    parser.add_argument("--no-symlink", action="store_true", help="Do not create AGENTS.md/CLAUDE.md partner symlink")
+    parser.add_argument(
+        "--symlink-mode",
+        choices=VALID_SYMLINK_MODES,
+        default=None,
+        help="Partner symlink policy: always (default, ensures AGENTS.md + CLAUDE.md), auto (CLAUDE.md when Claude detected), or never",
+    )
+    parser.add_argument("--no-symlink", action="store_true", help="Alias for --symlink-mode never")
     parser.add_argument("--allow-external-target", action="store_true", help="Allow symlinks resolving outside repo root")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
     try:
-        fws = parse_frameworks(args.frameworks) if args.frameworks else None
-        add_fws = parse_frameworks(args.add) if args.add else None
-        rem_fws = parse_frameworks(args.remove_framework) if args.remove_framework else None
-        if not args.remove and not fws and not add_fws and not rem_fws:
-            fws = list(ALL_FRAMEWORKS)
+        if args.preflight:
+            if any(
+                [
+                    args.frameworks,
+                    args.add,
+                    args.remove_framework,
+                    args.project_name,
+                    args.remove,
+                    args.no_symlink,
+                    args.symlink_mode is not None,
+                ]
+            ):
+                raise WireError("--preflight is read-only and cannot be combined with wiring/mutation flags")
+            report = preflight_repo(args.repo, allow_external_target=args.allow_external_target)
+        else:
+            fws = parse_frameworks(args.frameworks) if args.frameworks else None
+            add_fws = parse_frameworks(args.add) if args.add else None
+            rem_fws = parse_frameworks(args.remove_framework) if args.remove_framework else None
+            if not args.remove and not fws and not add_fws and not rem_fws:
+                fws = list(ALL_FRAMEWORKS)
 
-        report = wire_repo(
-            args.repo,
-            frameworks=fws,
-            add_frameworks=add_fws,
-            remove_frameworks=rem_fws,
-            project_name=args.project_name,
-            remove_all=args.remove,
-            create_symlink=not args.no_symlink,
-            allow_external_target=args.allow_external_target,
-            dry_run=args.dry_run,
-        )
+            report = wire_repo(
+                args.repo,
+                frameworks=fws,
+                add_frameworks=add_fws,
+                remove_frameworks=rem_fws,
+                project_name=args.project_name,
+                remove_all=args.remove,
+                create_symlink=not args.no_symlink,
+                symlink_mode=args.symlink_mode,
+                allow_external_target=args.allow_external_target,
+                dry_run=args.dry_run,
+            )
     except WireError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 2

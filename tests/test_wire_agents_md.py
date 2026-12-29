@@ -181,6 +181,167 @@ class WireAgentsMdTests(unittest.TestCase):
             with self.assertRaises(wam.WireError):
                 wam.wire_repo(repo3, frameworks=["lean-sdlc"])
 
+    def test_preflight_detects_harnesses_git_siblings_case_mismatch_and_separate_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            repo = root / "DemoMacApp"
+            repo.mkdir()
+            (repo / "Package.swift").write_text("// swift\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (repo / "CLAUDE.md").write_text("# Separate Claude\n", encoding="utf-8")
+
+            # 1. Host detection with NO Claude vs WITH Claude signals (dir, file, cli, env, app)
+            h_none = wam.detect_host_harnesses(
+                home=fake_home,
+                env={},
+                which_fn=lambda _: None,
+                extra_app_paths=(),
+                check_gh_auth=False,
+            )
+            self.assertFalse(h_none["claude"]["installed"])
+            self.assertFalse(h_none["codex"]["installed"])
+            self.assertFalse(h_none["antigravity"]["installed"])
+            self.assertFalse(h_none["gh"]["installed"])
+
+            (fake_home / ".claude").mkdir()
+            (fake_home / ".claude.json").write_text("{}", encoding="utf-8")
+            fake_app = root / "Claude.app"
+            fake_app.mkdir()
+            h_all = wam.detect_host_harnesses(
+                home=fake_home,
+                env={"CLAUDECODE": "1"},
+                which_fn=lambda name: f"/usr/bin/{name}" if name in ("claude", "codex", "agy", "gh") else None,
+                extra_app_paths=(fake_app,),
+                check_gh_auth=False,
+            )
+            self.assertTrue(h_all["claude"]["installed"])
+            self.assertIn("cli:claude", h_all["claude"]["signals"])
+            self.assertIn("dir:~/.claude", h_all["claude"]["signals"])
+            self.assertIn("file:~/.claude.json", h_all["claude"]["signals"])
+            self.assertIn("env:CLAUDECODE", h_all["claude"]["signals"])
+            self.assertIn("app:Claude.app", h_all["claude"]["signals"])
+            self.assertTrue(h_all["codex"]["installed"])
+            self.assertTrue(h_all["antigravity"]["installed"])
+            self.assertTrue(h_all["gh"]["installed"])
+
+            # 2. Preflight reports separate files, stack hints, sibling skills, and non-git warning
+            pf = wam.preflight_repo(
+                repo,
+                home=fake_home,
+                env={},
+                which_fn=lambda name: "/usr/bin/claude" if name == "claude" else None,
+                extra_app_paths=(),
+                check_gh_auth=False,
+            )
+            self.assertTrue(pf["harnesses"]["claude"]["installed"])
+            self.assertTrue(pf["instruction_files"]["separate_files"])
+            self.assertFalse(pf["instruction_files"]["symlinked_together"])
+            self.assertEqual(pf["instruction_files"]["recommended_symlink_mode"], "always")
+            self.assertIn("Package.swift", pf["stack_hints"])
+            self.assertEqual(pf["sibling_skills"]["missing"], [])
+            self.assertEqual(set(pf["sibling_skills"]["present"]), set(wam.ALL_FRAMEWORKS))
+            self.assertFalse(pf["git"]["is_repo"])
+            self.assertTrue(any("separate regular files" in w for w in pf["warnings"]))
+
+            # 3. CLI --preflight succeeds cleanly and rejects mutation flags
+            self.assertEqual(wam.main(["--preflight", "--repo", str(repo)]), 0)
+            self.assertEqual(wam.main(["--preflight", "--repo", str(repo), "--frameworks", "all"]), 2)
+
+    def test_symlink_modes_wrong_case_separate_files_and_config_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Default (--symlink-mode always) creates CLAUDE.md -> AGENTS.md even if Claude not detected
+            r_always = root / "always_repo"
+            r_always.mkdir()
+            res_a = wam.wire_repo(r_always, frameworks=["lean-sdlc"], claude_detected=False)
+            self.assertEqual(res_a["symlink_mode"], "always")
+            self.assertFalse(res_a["claude_detected"])
+            self.assertTrue((r_always / "CLAUDE.md").is_symlink())
+            self.assertTrue(res_a["config_file"]["changed"])
+
+            # 2. --symlink-mode auto respects claude_detected when creating CLAUDE.md,
+            #    and still creates AGENTS.md -> CLAUDE.md when repo only has CLAUDE.md
+            r_auto_no = root / "auto_no_claude"
+            r_auto_no.mkdir()
+            res_an = wam.wire_repo(r_auto_no, frameworks=["lean-sdlc"], symlink_mode="auto", claude_detected=False)
+            self.assertTrue((r_auto_no / "AGENTS.md").is_file())
+            self.assertFalse((r_auto_no / "CLAUDE.md").exists())
+            self.assertEqual(res_an["symlink_action"], "unchanged")
+
+            r_auto_yes = root / "auto_with_claude"
+            r_auto_yes.mkdir()
+            wam.wire_repo(r_auto_yes, frameworks=["lean-sdlc"], symlink_mode="auto", claude_detected=True)
+            self.assertTrue((r_auto_yes / "CLAUDE.md").is_symlink())
+
+            r_auto_claude_only = root / "auto_claude_only"
+            r_auto_claude_only.mkdir()
+            (r_auto_claude_only / "CLAUDE.md").write_text("# Claude rules\n", encoding="utf-8")
+            wam.wire_repo(r_auto_claude_only, frameworks=["lean-sdlc"], symlink_mode="auto", claude_detected=False)
+            self.assertTrue((r_auto_claude_only / "AGENTS.md").is_symlink())
+
+            # 3. Wrong-case filename (claude.md / agents.md) MUST fail closed with git mv hint and ZERO writes!
+            r_case = root / "wrong_case"
+            r_case.mkdir()
+            (r_case / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+            (r_case / "claude.md").write_text("# Lowercase\n", encoding="utf-8")
+            with self.assertRaises(wam.WireError) as ctx:
+                wam.wire_repo(r_case, frameworks=["lean-sdlc"])
+            self.assertIn("git mv -f claude.md CLAUDE.md", str(ctx.exception))
+            self.assertFalse((r_case / ".sdlc" / "config.json").exists())
+
+            # 4. Separate regular AGENTS.md & CLAUDE.md -> fail-safe updates BOTH and emits drift warning!
+            r_sep = root / "separate_files"
+            r_sep.mkdir()
+            (r_sep / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (r_sep / "CLAUDE.md").write_text("# Claude\n", encoding="utf-8")
+            res_sep = wam.wire_repo(r_sep, frameworks=["lean-sdlc"])
+            self.assertEqual(len(res_sep["updated_files"]), 2)
+            self.assertIn("SDLC-SKILLS:START", (r_sep / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertIn("SDLC-SKILLS:START", (r_sep / "CLAUDE.md").read_text(encoding="utf-8"))
+            self.assertTrue(any("separate regular files" in w for w in res_sep["warnings"]))
+
+            # 5. Custom .sdlc/config.json paths & extra metadata preserved across --add / --remove-framework!
+            r_cfg = root / "preserve_cfg"
+            (r_cfg / ".sdlc").mkdir(parents=True)
+            (r_cfg / ".sdlc" / "config.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "project": "CustomProj",
+                        "enabled": ["zero-touch-qa"],
+                        "reviewer_order": ["codex", "gemini", "claude"],
+                        "configs": {"qa_manifest": "qa/custom-qa.json", "custom_key": "keep-me"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            wam.wire_repo(r_cfg, add_frameworks=["lean-sdlc"])
+            cfg_after_add = json.loads((r_cfg / ".sdlc" / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_after_add["configs"]["qa_manifest"], "qa/custom-qa.json")
+            self.assertEqual(cfg_after_add["configs"]["register"], "REGISTER.md")
+            self.assertEqual(cfg_after_add["configs"]["custom_key"], "keep-me")
+            self.assertEqual(cfg_after_add["reviewer_order"], ["codex", "gemini", "claude"])
+
+            wam.wire_repo(r_cfg, remove_frameworks=["zero-touch-qa"])
+            cfg_after_rem = json.loads((r_cfg / ".sdlc" / "config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("qa_manifest", cfg_after_rem["configs"])
+            self.assertEqual(cfg_after_rem["configs"]["register"], "REGISTER.md")
+            self.assertEqual(cfg_after_rem["configs"]["custom_key"], "keep-me")
+
+            # 6. Conflicting flags, missing repo, and directory AGENTS.md fail closed with WireError / exit 2!
+            self.assertEqual(wam.main(["--repo", str(root / "does_not_exist"), "--frameworks", "lean-sdlc"]), 2)
+            self.assertEqual(wam.main(["--repo", str(r_always), "--frameworks", "lean-sdlc", "--add", "zero-touch-qa"]), 2)
+            self.assertEqual(wam.main(["--repo", str(r_always), "--remove", "--add", "lean-sdlc"]), 2)
+            self.assertEqual(wam.main(["--repo", str(r_always), "--no-symlink", "--symlink-mode", "always"]), 2)
+
+            r_dir = root / "dir_agents"
+            (r_dir / "AGENTS.md").mkdir(parents=True)
+            with self.assertRaises(wam.WireError):
+                wam.wire_repo(r_dir, frameworks=["lean-sdlc"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,9 @@ Use this playbook (via `sdlc-setup` or directly) to create a minimal, JSON-confi
 2. If `<repo>/qa-engine.json` exists (`zero-touch-qa`), record its path so Discovery reuses its L1/NFR/E2E signals.
 3. Locate router/screens, existing E2E screenshot folders, README/PRDs, and issue tracker (`git remote -v`).
 
-## Step 2 — Ask 3–5 Short Questions (Skip Already Answered in `sdlc-setup`)
-1. **Staging target & `allowed_hosts`:** Non-production `base_url`, explicit `allowed_hosts`, `healthcheck_url`, and test-account env vars.
+## Step 2 — Confirm Choices via Interactive Question Cards (Skip Already Answered in `sdlc-setup`)
+When run standalone, use native interactive question cards (`ask_question` / `AskUserQuestion` / `ask_user`; numbered choices with `(Recommended)` fallback only on plain CLI):
+1. **Target type & `allowed_hosts`:** Web staging/local (`base_url`, explicit `allowed_hosts`, `healthcheck_url`, test-account env vars) **OR** Desktop / macOS / Mobile / CLI local-only target (no HTTP server).
 2. **Extra Deny-List terms & allowlisted mutation paths:** Any app-specific dangerous buttons/URLs beyond EN+VI defaults, and safe read-like `POST` paths (e.g., `/api/auth/login`, `/api/search`).
 3. **North Star & Explicit Non-Goals:** Top 2–3 core user journeys and 2–3 Non-Goals Judge must drop.
 4. **Delivery channel & cadence:** GitHub Issues (`discovery:proposed`), Linear, AgentDesk cards, or local Digest; on-demand vs scheduled (`run_discovery.sh`).
@@ -63,6 +64,8 @@ Record Product, Target Users & Pricing/Positioning, Stage, North-Star Metric, Co
 }
 ```
 
+> **Desktop / macOS / Mobile / CLI Apps (No HTTP Server):** Set `"mode": "local"`, `"base_url": "http://127.0.0.1"`, `"allowed_hosts": ["127.0.0.1", "localhost"]`, `"healthcheck_url": ""`, and `"auth": { "strategy": "none", "env_vars": [] }` (replacing `watch_paths` with your real source dirs, e.g., `["Sources/", "App/"]`). Keeping a local loopback `base_url` ensures `discovery_policy.py`'s fail-closed origin validator passes for GUI click/key plans while empty `healthcheck_url` skips HTTP probes.
+
 ### 3. `.discovery/decisions.md` (Owner Taste Memory)
 Create the 5-column markdown table (`Date | Root Cause / Topic | Issue | Decision | Owner Reason / Rule`).
 
@@ -76,13 +79,13 @@ Must call `<SKILL_DIR>/scripts/discovery_policy.py` (or consume `discovery_polic
 Seed messy real names (Vietnamese/CJK/Emoji, long titles), empty (`0`), singular (`1` — pluralization), large (`500+`), and `403`/error/offline states.
 
 ### 6. GitHub Labels & Incremental Wiring
-- If using GitHub Issues, create labels once (`discovery:proposed`, `discovery:bug`, `discovery:uiux`, `discovery:perf`, `discovery:enhancement`, `discovery:approved`, `discovery:deferred`, `discovery:rejected`) via `gh label create ... --force`.
-- Wire incrementally without unwiring other frameworks (using the installed `sdlc-setup` skill directory):
+- **GitHub Labels:** If using GitHub Issues AND a GitHub remote exists with authenticated `gh`, create labels once (`discovery:proposed`, `discovery:bug`, `discovery:uiux`, `discovery:perf`, `discovery:enhancement`, `discovery:approved`, `discovery:deferred`, `discovery:rejected`) via `gh label create ... --force`. Otherwise skip cleanly and print exact commands in the handoff summary.
+- **Incremental Wiring (Standalone Only — Skip When Invoked via `sdlc-setup`):** Resolve `<SKILLS_ROOT>` from this skill's parent directory (never hardcode `~/.agents/skills/`):
   ```bash
-  python3 ~/.agents/skills/sdlc-setup/scripts/wire_agents_md.py --repo . --add product-discovery-loop
+  python3 <SKILLS_ROOT>/sdlc-setup/scripts/wire_agents_md.py --repo . --add product-discovery-loop
   ```
 
 ## Step 4 — Mandatory Self-Verification Checklist
-- [ ] `discovery_policy.py check-action` refuses `"Delete account"`, `"Xóa tài khoản"` (both NFC and NFD), `"Gỡ bỏ"`, nameless icon click `{"op":"click","name":""}`, and external/prod URLs; `check-request` blocks unallowlisted `POST`.
-- [ ] `run_discovery.sh --repo . --harness dry-run --no-quota-check` exits `0` cleanly (verifying gate + reservation and releasing the reservation WITHOUT advancing `last_sha` or schedule state).
+- [ ] `<SKILL_DIR>/scripts/discovery_policy.py check-action` refuses `"Delete account"`, `"Xóa tài khoản"` (both NFC and NFD), `"Gỡ bỏ"`, nameless icon click `{"op":"click","name":""}`, and external/prod URLs; `check-request` blocks unallowlisted `POST`.
+- [ ] `<SKILL_DIR>/scripts/run_discovery.sh --repo . --harness dry-run --no-quota-check --skip-healthcheck` exits `0` cleanly (verifying config, gate + reservation, and releasing the reservation WITHOUT advancing `last_sha` or schedule state; omit `--skip-healthcheck` when your staging/local server is live — `--skip-healthcheck` is fail-closed rejected on live harnesses).
 - [ ] `.discovery/state/` is in `.gitignore` and zero secrets were committed.

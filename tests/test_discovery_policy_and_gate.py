@@ -332,6 +332,88 @@ class DiscoveryPolicyAndGateTests(unittest.TestCase):
             )
             self.assertEqual(r_sib.returncode, 0, f"Sibling worktree commit should NOT fail discovery: {r_sib.stderr}")
 
+            # 7. --skip-healthcheck allows offline bootstrap dry-run, and FAILS CLOSED on live harnesses!
+            (repo / ".discovery" / "state" / "last_run.json").unlink()
+            (repo / ".discovery" / "surface-map.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "2.2",
+                        "environment": {
+                            "mode": "local",
+                            "base_url": "http://127.0.0.1:1",
+                            "allowed_hosts": ["127.0.0.1", "localhost"],
+                            "healthcheck_url": "http://127.0.0.1:1/health",
+                            "watch_paths": ["src/"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_unhealthy = subprocess.run(
+                ["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run", "--no-quota-check"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_unhealthy.returncode, 2)
+            self.assertIn("env_unhealthy", r_unhealthy.stderr)
+
+            r_skip_ok = subprocess.run(
+                [
+                    "bash",
+                    str(wrapper),
+                    "--repo",
+                    str(repo),
+                    "--harness",
+                    "dry-run",
+                    "--no-quota-check",
+                    "--skip-healthcheck",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_skip_ok.returncode, 0, r_skip_ok.stderr)
+            self.assertIn("Dry-run OK", r_skip_ok.stdout)
+
+            for live_h in ("claude", "codex", "antigravity"):
+                r_live_skip = subprocess.run(
+                    [
+                        "bash",
+                        str(wrapper),
+                        "--repo",
+                        str(repo),
+                        "--harness",
+                        live_h,
+                        "--no-quota-check",
+                        "--skip-healthcheck",
+                    ],
+                    env=mock_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_live_skip.returncode, 2, f"--skip-healthcheck must fail closed for {live_h}")
+                self.assertIn("only allowed with --harness dry-run", r_live_skip.stderr)
+
+            # 8. Desktop/macOS/Mobile/CLI local-only config (empty healthcheck_url) passes both policy and dry-run!
+            desktop_cfg = {
+                "schema_version": "2.2",
+                "environment": {
+                    "mode": "local",
+                    "base_url": "http://127.0.0.1",
+                    "allowed_hosts": ["127.0.0.1", "localhost"],
+                    "healthcheck_url": "",
+                    "watch_paths": ["src/"],
+                },
+            }
+            (repo / ".discovery" / "surface-map.json").write_text(json.dumps(desktop_cfg), encoding="utf-8")
+            self.assertTrue(dp.evaluate_action({"op": "click", "name": "Open Preferences"}, desktop_cfg)[0])
+            self.assertFalse(dp.evaluate_action({"op": "click", "name": "Xóa toàn bộ"}, desktop_cfg)[0])
+            r_desk = subprocess.run(
+                ["bash", str(wrapper), "--repo", str(repo), "--harness", "dry-run", "--no-quota-check"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_desk.returncode, 0, r_desk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

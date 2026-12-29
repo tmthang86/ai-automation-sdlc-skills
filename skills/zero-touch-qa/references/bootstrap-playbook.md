@@ -1,4 +1,4 @@
-# `zero-touch-qa` — Mode 1: Bootstrap Playbook (v2.1)
+# `zero-touch-qa` — Mode 1: Bootstrap Playbook (v2.2)
 
 Use this playbook (via `sdlc-setup` or directly) to wire a minimal, trusted `qa-engine.json` with named profiles (`starter`, `fast`, `merge`, `release`) into any repository.
 
@@ -8,13 +8,14 @@ Use this playbook (via `sdlc-setup` or directly) to wire a minimal, trusted `qa-
 1. Identify `platform`: `web`, `ios`, `android`, `macos-appkit`, `macos-swiftui`, `desktop`, `electron`, `flutter`, or `cli-api`.
 2. Locate existing unit tests, linters, E2E suites, and screenshot output directories (outside `dist/qa-reports/`).
 3. Define **3–6 specialist `auditor_groups`** with lowercase safe IDs (`^[a-z0-9][a-z0-9_-]{0,63}$`, e.g., `shell-menus`, `views`, `modals`, `contrast-i18n`).
+4. When run standalone (outside `sdlc-setup`), confirm platform/layers and whether to install local PreToolUse merge hooks via interactive question cards (`ask_question` / `AskUserQuestion` / `ask_user`).
 
 ## Step 2 — Generate `<repo>/qa-engine.json` (Trusted Executable Manifest)
 Prefer `argv` array commands (`["pytest", "-q"]`) over `shell: true` strings. Always define explicit `profiles` so starter repos never fail default commands:
 
 ```json
 {
-  "schema_version": "2.1",
+  "schema_version": "2.2",
   "project": "MyApp",
   "platform": "web",
   "report_dir": "dist/qa-reports",
@@ -38,19 +39,24 @@ Prefer `argv` array commands (`["pytest", "-q"]`) over `shell: true` strings. Al
 
 Add `l2_fuzzer`, `nfr_gate`, and `l3_live_e2e` as the repo matures, and expand `profiles.merge.layers` accordingly.
 
-## Step 3 — Incremental Wiring & Verification
-1. Add BOTH `dist/qa-reports/` and your screenshot output dir (e.g., `artifacts/e2e/`) to `.gitignore` so test screenshots never dirty the working tree. Prefer writing screenshots directly to `$QA_SCREENSHOT_DIR` (`$QA_RUN_DIR/screenshots`, set automatically by `qa_runner.py`); PNGs harvested from `screenshot_globs` must be fresher than run start (`mtime >= run_start`).
-2. Wire incrementally without clobbering other enabled frameworks (point to the installed `sdlc-setup` skill directory, e.g., `~/.agents/skills/sdlc-setup` or `~/.claude/skills/sdlc-setup`):
+## Step 3 — Optional PreToolUse Hooks, Wiring & Verification
+Resolve `<SKILL_DIR>` from this skill's own directory and `<SKILLS_ROOT>` from its parent (never hardcode `~/.agents/skills/` — installs may live in `~/.claude/skills/` or project-local paths).
+
+1. **`.gitignore`:** Add BOTH `dist/qa-reports/` and your screenshot output dir (e.g., `artifacts/e2e/`) to `.gitignore` so test screenshots never dirty the working tree. Prefer writing screenshots directly to `$QA_SCREENSHOT_DIR` (`$QA_RUN_DIR/screenshots`, set automatically by `qa_runner.py`); PNGs harvested from `screenshot_globs` must be fresher than run start (`mtime >= run_start`).
+2. **Optional PreToolUse Merge Hooks (if opted in by user):** Based on detected host harnesses, safely merge the matching `qa_merge_gate.py --hook-stdin` block from [harness-and-mcp.md](./harness-and-mcp.md) into `.agents/hooks.json` (Antigravity) and/or `.claude/settings.json` (Claude Code) without clobbering existing settings, then verify valid JSON.
+3. **Incremental Wiring (Standalone Only — Skip When Invoked via `sdlc-setup`):**
    ```bash
-   python3 ~/.agents/skills/sdlc-setup/scripts/wire_agents_md.py --repo . --add zero-touch-qa
+   python3 <SKILLS_ROOT>/sdlc-setup/scripts/wire_agents_md.py --repo . --add zero-touch-qa
    ```
-3. Run strict validation (0 tokens):
+4. **Strict Manifest Validation (0 Tokens — Validate Both `starter` and `merge`):**
    ```bash
-   python3 ~/.agents/skills/zero-touch-qa/scripts/qa_runner.py --manifest qa-engine.json --profile starter --validate-only
+   python3 <SKILL_DIR>/scripts/qa_runner.py --manifest qa-engine.json --profile starter --validate-only
+   python3 <SKILL_DIR>/scripts/qa_runner.py --manifest qa-engine.json --profile merge --validate-only
    ```
-4. Run `--profile starter` once and confirm the starter gate exits `0`:
+5. **Run Starter Profile Once & Confirm Starter Gate Exits `0`** *(requires at least 1 git commit so `HEAD` exists)*:
    ```bash
-   python3 ~/.agents/skills/zero-touch-qa/scripts/qa_merge_gate.py \
+   python3 <SKILL_DIR>/scripts/qa_runner.py --manifest qa-engine.json --profile starter
+   python3 <SKILL_DIR>/scripts/qa_merge_gate.py \
      --report dist/qa-reports/latest-starter-summary.json \
      --allow-profile starter --allow-fast --allow-dirty
    ```

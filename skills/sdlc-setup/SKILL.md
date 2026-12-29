@@ -16,45 +16,73 @@ Use this skill when setting up, adding, removing, or updating SDLC/QA/Discovery/
 
 ## Procedure (5 Steps)
 
-### Step 1 — Fast Repo Survey & Environment Preflight
-Inspect high-signal files only (do NOT crawl the full codebase):
-1. **Stack & build:** `package.json`, `pubspec.yaml`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Package.swift`, `Makefile`, `docker-compose*.yml`.
-2. **Existing instructions & overrides:** `AGENTS.md`, `CLAUDE.md` (check symlink targets!), `AGENTS.override.md` (warn if present, as Codex gives it precedence), `.sdlc/config.json`, `qa-engine.json`, `.discovery/`, `.customer-lab/`, `docs/`, `plans/`, `.github/workflows/`.
-3. **Sibling skill preflight:** Check that the sibling directories (`../lean-sdlc`, `../zero-touch-qa`, `../product-discovery-loop`, `../virtual-customer-lab`) exist beside this skill. If any selected framework is missing (e.g., installed via `--only sdlc-setup` or partial `npx skills add`), tell the user to install the full suite first (`./install.sh` or `npx skills add tmthang86/ai-automation-sdlc-skills -g`).
+### Step 1 — Zero-Mutation Preflight & Fast Repo Survey
+Resolve `<SKILL_DIR>` from this skill's own directory (never hardcode `~/.agents/skills/` — installs may live in `~/.claude/skills/` or project-local `.claude/skills/`). Run the built-in read-only preflight first (do NOT crawl the full codebase):
 
-### Step 2 — Recommend & Ask the User Which Frameworks to Apply
-Present a 5-line repo diagnosis and ask **in one concise turn**:
-1. **Which frameworks to enable** (or add/remove from existing `.sdlc/config.json`):
-   - **`lean-sdlc`** — Spec-First, 1 task/worktree, `REG-xxx` Zero-Repeat-Bug, Risk-Tiered Fresh Cross-Model Review, Round 2+ Reviewer Takeover, Wave Batch CI.
-   - **`zero-touch-qa`** — Hard QA Gate: `qa-engine.json` profiles (`starter/fast/merge/release`), L1 invariants, L2 fuzzer, NFR gate, L3 isolated E2E, L4 Specialist Contact-Sheet Vision, commit/run-pinned Merge Gate & PreToolUse hooks.
-   - **`product-discovery-loop`** — Low-token continuous Bug/UI-UX/Enhancement proposals (`0` tokens on idle days, 3-phase Explorer, EN/VI code-enforced `discovery_policy.py`, Anti-Spam Judge, Owner Taste Memory).
-   - **`virtual-customer-lab`** — 2-phase Blind Buying Persona Council on real release artifacts + deterministic `customer_lab_gate.py` launch readiness gate.
-   - **`all`** — Enable and compose all 4 frameworks cleanly.
-2. **Ask 3–5 targeted tailoring questions** ONLY for selected frameworks (staging URL & `allowed_hosts`, test-account env vars, Non-Goals & Deny-List extras, reviewer model order, release build artifact format). Wait for answers before writing files.
+```bash
+python3 <SKILL_DIR>/scripts/wire_agents_md.py --preflight --repo .
+```
 
-### Step 3 — Bootstrap Selected Frameworks (Zero Duplication)
-Read [references/integration-matrix.md](./references/integration-matrix.md) so shared files are reused (e.g., `product-discovery-loop` reuses `qa-engine.json` L1/NFR paths; `virtual-customer-lab` shares `.discovery/PRODUCT_CONTEXT.md` & `decisions.md`).
+Inspect the JSON output (plus only high-signal manifests like `package.json`, `Package.swift`, `README.md`, or existing `qa-engine.json` / `.github/workflows/` to infer sensible defaults):
+1. **Detected host harnesses:** `harnesses.claude` (CLI / `~/.claude` / `Claude.app` / env), `codex`, `antigravity`, and `gh` (`installed` + `authenticated`).
+2. **Instruction files & casing:** `AGENTS.md` / `CLAUDE.md` presence, `symlinked_together`, `separate_files` (drift risk), `case_mismatches` (wrong-case `claude.md` / `agents.md` — must be fixed before wiring!), and `AGENTS.override.md` warning.
+3. **Git & sibling skills:** `git.is_repo`, `git.has_commits` (warn upfront if 0 commits because commit-pinned QA/Discovery gates require `HEAD`), `git.remote_is_github`, existing `.sdlc/config.json`, and `sibling_skills.missing` (if any selected framework is missing beside `sdlc-setup`, tell the user to install the full suite via `./install.sh` or `npx skills add tmthang86/ai-automation-sdlc-skills -g`).
 
-For each selected framework (after confirming its sibling folder exists), load **only its `references/bootstrap-playbook.md`**:
-- `lean-sdlc` -> `../lean-sdlc/references/bootstrap-playbook.md`
-- `zero-touch-qa` -> `../zero-touch-qa/references/bootstrap-playbook.md`
-- `product-discovery-loop` -> `../product-discovery-loop/references/bootstrap-playbook.md`
-- `virtual-customer-lab` -> `../virtual-customer-lab/references/bootstrap-playbook.md`
+### Step 2 — Interactive Question Cards (Multi-Turn As Needed, Never Free-Form Chat)
+Present a crisp 5-line repo + environment diagnosis (stack, existing configs, detected harnesses including Claude/Codex/Antigravity/`gh`, `AGENTS.md`/`CLAUDE.md` status, and any preflight warnings).
 
-### Step 4 — Safely Wire `.sdlc/config.json` & `AGENTS.md` / `CLAUDE.md`
-Run the built-in fail-closed wiring CLI (keeps the managed block strictly `< 1.8 KB`, preserves existing rules, symlinks, line endings, and file modes, and includes the **Role Guard**):
+**Mandatory Question-Card Protocol:**
+- ALWAYS collect decisions via the host's native interactive question-card tool:
+  - **Antigravity:** `ask_question`
+  - **Claude Code:** `AskUserQuestion`
+  - **AgentDesk:** `ask_user`
+  - **Plain CLI fallback (ONLY if no card tool exists, e.g., Codex CLI):** compact numbered multiple-choice choices with `(Recommended)` first so the user can answer `defaults` or `1a, 2b`.
+- **NEVER announce questions in prose and end the turn without actually invoking the question tool.**
+- Put concrete, repo-inferred `(Recommended)` options in every card so the user clicks instead of typing essays (users can always pick the built-in write-in/"Other" option for custom values).
+- **Multi-turn at agent discretion:** Ask as many focused questions across **1 or more card rounds** as needed for this repo's complexity (skip anything already specified by the user):
+  1. **Framework & Instruction Wiring Card(s):**
+     - Which of the 4 frameworks to enable/add/remove (`lean-sdlc`, `zero-touch-qa`, `product-discovery-loop`, `virtual-customer-lab`, or `all`).
+     - Instruction wiring default: **both `AGENTS.md` + `CLAUDE.md` symlink (`--symlink-mode always`)** so Claude Code, Antigravity, Codex, and AgentDesk all stay synced (mention whether Claude was detected on this host). If `separate_files` is true, ask whether to keep both updated separately (fail-safe) or consolidate into `AGENTS.md` + `CLAUDE.md -> AGENTS.md`. If `case_mismatches` exist, confirm renaming to exact uppercase first.
+  2. **Framework-Tailoring Card Round(s) (ONLY for selected frameworks):**
+     - `lean-sdlc`: cross-model reviewer order (tailored to detected CLIs), solo PR CI vs Wave Batch CI (`scripts/ci/batch.sh`), living docs layout.
+     - `zero-touch-qa`: inferred platform & starter/merge commands, plus **opt-in PreToolUse merge hook** for detected harnesses (`.agents/hooks.json` for Antigravity, `.claude/settings.json` for Claude Code).
+     - `product-discovery-loop`: app target type (Web staging/local `base_url` + `allowed_hosts` vs Desktop/macOS/Mobile/CLI local mode), delivery channel (GitHub Issues `discovery:proposed`, AgentDesk, or local Digest), auth env vars & extra Non-Goals/Deny-List phrases.
+     - `virtual-customer-lab`: Persona Council size (`5` MVP vs `8` pre-launch) and release artifact format.
+- Wait until required answers are received before writing files.
+
+### Step 3 — Bootstrap Selected Frameworks (Zero Duplication, Single Wiring Pass)
+Read [references/integration-matrix.md](./references/integration-matrix.md) so shared contracts are reused (`product-discovery-loop` reuses `qa-engine.json`; `virtual-customer-lab` shares `.discovery/PRODUCT_CONTEXT.md` & `decisions.md`).
+
+For each selected framework (confirmed in `sibling_skills.present`), load **only its `references/bootstrap-playbook.md`** from `<SKILLS_ROOT>` (`sibling_skills.skills_root`):
+- `lean-sdlc` -> `<SKILLS_ROOT>/lean-sdlc/references/bootstrap-playbook.md`
+- `zero-touch-qa` -> `<SKILLS_ROOT>/zero-touch-qa/references/bootstrap-playbook.md`
+- `product-discovery-loop` -> `<SKILLS_ROOT>/product-discovery-loop/references/bootstrap-playbook.md`
+- `virtual-customer-lab` -> `<SKILLS_ROOT>/virtual-customer-lab/references/bootstrap-playbook.md`
+
+Coordination rules during `sdlc-setup`:
+- **Skip individual `wire_agents_md.py --add` calls inside playbooks** — Step 4 wires all selected frameworks once atomically.
+- **GitHub labels (`discovery:*`):** Only run `gh label create` when `git.remote_is_github` and `harnesses.gh.authenticated` are true; otherwise skip cleanly and print exact commands in Step 5 handoff.
+- **PreToolUse hooks (if opted in):** Safely merge into `.agents/hooks.json` and/or `.claude/settings.json` (preserving any existing user settings/hooks; see `<SKILLS_ROOT>/zero-touch-qa/references/harness-and-mcp.md`).
+
+### Step 4 — Safely Wire `.sdlc/config.json` & `AGENTS.md` + `CLAUDE.md`
+Run the built-in fail-closed wiring CLI once (defaults to `--symlink-mode always` to ensure **both** exact-uppercase `AGENTS.md` and `CLAUDE.md` symlink, keeps managed block `< 1.8 KB`, preserves custom `.sdlc/config.json` paths, existing rules, symlinks, CRLF/LF, and modes, and includes the **Role Guard**):
 
 ```bash
 python3 <SKILL_DIR>/scripts/wire_agents_md.py \
   --repo . \
   --frameworks "<comma-separated-list-or-all>" \
+  --symlink-mode always \
   [--project-name "<name>"]
 ```
 
-To add or remove a single framework later without touching others, use `--add <fw>` or `--remove-framework <fw>`. If `wire_agents_md.py` exits non-zero (damaged markers, symlink loop, or external symlink target), **stop and report the exact line numbers** — never force-overwrite user rules.
+Use `--add <fw>` or `--remove-framework <fw>` for incremental updates later (`--symlink-mode auto` or `--symlink-mode never` only when explicitly chosen). If `wire_agents_md.py` exits non-zero (damaged markers, wrong-case `claude.md`/`agents.md`, symlink loop, or external target), **stop and report the exact error/remediation** — never force-overwrite user rules.
 
 ### Step 5 — Dry-Run Verification & Concise Handoff
-1. Verify `wire_agents_md.py` passed (`AGENTS.md` + `CLAUDE.md` clean, `< 16 KB` / `200` lines, `.sdlc/config.json` valid).
-2. Run each selected framework's 0-token validation (`qa_runner.py --validate-only`, `gate_common.py check --no-quota-check`, `discovery_policy.py` deny test, `local-checks.sh`).
-3. Confirm runtime state paths (`.discovery/state/`, `dist/qa-reports/`, `.customer-lab/runs/`) are in `.gitignore` and zero secrets were written.
-4. Report created/updated files, enabled frameworks, and exact verification outputs concisely.
+1. Verify `wire_agents_md.py` passed (exact-uppercase `AGENTS.md` + `CLAUDE.md` symlink, `< 16 KB` / `200` lines, `.sdlc/config.json` valid, no unresolved warnings).
+2. Run each selected framework's 0-token checks (if `git.has_commits` is `false`, note checks requiring an initial commit):
+   - **`lean-sdlc`:** `REGISTER.md` present; `bash -n scripts/ci/local-checks.sh` (and `scripts/ci/batch.sh` if created) + `scripts/ci/local-checks.sh` exits `0`.
+   - **`zero-touch-qa`:** `qa_runner.py --manifest qa-engine.json --profile starter --validate-only` and `--profile merge --validate-only`; run `--profile starter` + `qa_merge_gate.py --report dist/qa-reports/latest-starter-summary.json --allow-profile starter --allow-fast --allow-dirty` (when `HEAD` exists); validate any installed hook JSON parses cleanly.
+   - **`product-discovery-loop`:** `discovery_policy.py` deny tests (EN + VI NFC/NFD + nameless click + unallowlisted `POST`); `run_discovery.sh --repo . --harness dry-run --no-quota-check --skip-healthcheck` exits `0` (omit `--skip-healthcheck` if staging/local target is live).
+   - **`virtual-customer-lab`:** verify `.customer-lab/personas.json` parses as valid JSON with unique persona IDs and zero repo source-code paths, `seed-world.*` passes syntax check & is executable, and `customer_lab_gate.py --help` exits `0`.
+3. Confirm runtime state paths (`.discovery/state/`, `dist/qa-reports/`, screenshot dirs, `.customer-lab/runs/`) are in `.gitignore` and zero secrets were written.
+4. Report created/updated files, enabled frameworks, detected harnesses & symlink state, and exact verification outputs concisely.

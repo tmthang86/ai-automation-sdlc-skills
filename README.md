@@ -35,10 +35,10 @@ Open **any** project repository in Antigravity, Claude Code, Codex CLI, or Agent
 > **"Run `sdlc-setup` for this project"**
 
 `sdlc-setup` will:
-1. Survey your repository (stack, existing `AGENTS.md`/`CLAUDE.md`/`AGENTS.override.md`, tests, CI, issue tracker).
-2. Ask which of the **4 frameworks** you want to enable (any subset or **All 4**), plus 3–5 concise tailoring questions.
+1. Run read-only `--preflight` to survey your repository and host harnesses (stack, installed Claude/Codex/Antigravity/`gh`, exact-case `AGENTS.md`/`CLAUDE.md`/`AGENTS.override.md`, git HEAD, tests, CI).
+2. Present interactive **question cards** (`ask_question` / `AskUserQuestion` / `ask_user`, across as many focused rounds as needed) to choose frameworks, tailoring options, and optional PreToolUse merge hooks.
 3. Bootstrap minimal project configs (`.sdlc/config.json`, `qa-engine.json`, `.discovery/surface-map.json`, `.customer-lab/`, etc.) with zero duplication.
-4. Wire a compact (`< 1.8 KB`), symlink-safe managed block (`<!-- SDLC-SKILLS:START ... -->`) into `AGENTS.md` / `CLAUDE.md` with a **Role Guard** (so reviewers, auditors, and blind personas follow only their assigned brief). Every future regular session then routes to the matching framework automatically, while hard safety invariants remain enforced by deterministic CLI gates.
+4. Wire a compact (`< 1.8 KB`), exact-case, symlink-safe managed block (`<!-- SDLC-SKILLS:START ... -->`) into **`AGENTS.md` + `CLAUDE.md` symlink** (always created by default so Claude Code & other harnesses stay synced) with a **Role Guard**, then run 0-token verification across every enabled framework.
 
 ---
 

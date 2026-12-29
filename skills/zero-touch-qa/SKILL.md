@@ -2,7 +2,7 @@
 name: zero-touch-qa
 description: >-
   Portable, project-agnostic, cross-agent (Antigravity, Claude Code, Codex CLI,
-  AgentDesk) Hard Technical QA Engine (v2.1). Bootstraps and runs a repo's
+  AgentDesk) Hard Technical QA Engine (v2.2). Bootstraps and runs a repo's
   `qa-engine.json` manifest across named profiles (`starter`, `fast`, `merge`,
   `release`) through deterministic L1 UI/API Invariants, L2 Seeded Monkey
   Fuzzing, NFR Leak/Latency/CWV Gates, L3 Isolated Live E2E, and L4 Parallel
@@ -10,7 +10,7 @@ description: >-
   with run/commit-pinned Merge Gates and per-harness PreToolUse hooks.
 ---
 
-# Zero-Touch Autonomous QA Engine (`zero-touch-qa` v2.1)
+# Zero-Touch Autonomous QA Engine (`zero-touch-qa` v2.2)
 
 Use this skill to **bootstrap** a repository's QA manifest (`qa-engine.json`) or **run hard technical QA** in either `converge` mode (fix bugs Regression-Test-First until 0 P0/P1/P2) or `audit-only` mode (strictly read-only on product code).
 

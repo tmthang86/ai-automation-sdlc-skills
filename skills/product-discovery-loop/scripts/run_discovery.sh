@@ -21,6 +21,7 @@ REPO_DIR="."
 HARNESS="dry-run"
 QUOTA_ARG=""
 NO_QUOTA_CHECK=0
+SKIP_HEALTHCHECK=0
 FORCE=0
 EXPLORER_BUDGET_USD="1.25"
 JUDGE_BUDGET_USD="0.75"
@@ -34,6 +35,7 @@ Options:
   --harness NAME          claude | codex | antigravity | dry-run (default: dry-run)
   --quota-pct N|unknown   Current quota usage percent (required unless --no-quota-check)
   --no-quota-check        Explicit opt-out for local/unmetered runs
+  --skip-healthcheck      Skip HTTP healthcheck (ONLY valid with --harness dry-run for bootstrap checks)
   --force                 Force run even if no diff/cooldown
   --explorer-budget USD   Claude explorer max budget USD (default: 1.25)
   --judge-budget USD      Claude judge max budget USD (default: 0.75)
@@ -47,6 +49,7 @@ while [ "$#" -gt 0 ]; do
     --harness) [ "$#" -ge 2 ] || { echo "Missing arg for --harness" >&2; exit 2; }; HARNESS="$2"; shift 2 ;;
     --quota-pct) [ "$#" -ge 2 ] || { echo "Missing arg for --quota-pct" >&2; exit 2; }; QUOTA_ARG="$2"; shift 2 ;;
     --no-quota-check) NO_QUOTA_CHECK=1; shift ;;
+    --skip-healthcheck) SKIP_HEALTHCHECK=1; shift ;;
     --force) FORCE=1; shift ;;
     --explorer-budget) [ "$#" -ge 2 ] || { echo "Missing arg" >&2; exit 2; }; EXPLORER_BUDGET_USD="$2"; shift 2 ;;
     --judge-budget) [ "$#" -ge 2 ] || { echo "Missing arg" >&2; exit 2; }; JUDGE_BUDGET_USD="$2"; shift 2 ;;
@@ -59,6 +62,11 @@ case "$HARNESS" in
   claude|codex|antigravity|dry-run) ;;
   *) echo "Error: unknown harness '$HARNESS' (allowed: claude, codex, antigravity, dry-run)" >&2; exit 2 ;;
 esac
+
+if [ "$SKIP_HEALTHCHECK" -eq 1 ] && [ "$HARNESS" != "dry-run" ]; then
+  echo "Error: --skip-healthcheck is only allowed with --harness dry-run (fail-closed for live runs)" >&2
+  exit 2
+fi
 
 cd "$REPO_DIR"
 STATE_DIR=".discovery/state"
@@ -149,7 +157,9 @@ GATE_CMD=(
   --weekly-days "$WEEKLY_DAYS"
 )
 [ -n "$WATCH_PATHS" ] && GATE_CMD+=(--watch-paths "$WATCH_PATHS")
-[ -n "$HEALTHCHECK_URL" ] && GATE_CMD+=(--healthcheck-url "$HEALTHCHECK_URL")
+if [ -n "$HEALTHCHECK_URL" ] && [ "$SKIP_HEALTHCHECK" -ne 1 ]; then
+  GATE_CMD+=(--healthcheck-url "$HEALTHCHECK_URL")
+fi
 if [ "$NO_QUOTA_CHECK" -eq 1 ]; then
   GATE_CMD+=(--no-quota-check)
 elif [ -n "$QUOTA_ARG" ]; then

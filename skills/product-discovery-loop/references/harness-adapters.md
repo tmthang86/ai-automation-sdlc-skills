@@ -13,7 +13,7 @@ Use the **shipped, tested wrapper** [scripts/run_discovery.sh](../scripts/run_di
   --repo /path/to/repo --harness claude --quota-pct "${QUOTA_PCT}"
 # (Use `--no-quota-check` only for explicit local/unmetered runs.)
 ```
-Passes explicit `--allowedTools "Read,Glob,Grep,Bash,Write"` and `--max-budget-usd` caps; fails loudly if any file outside `.discovery/state/` is modified.
+Passes scoped `--allowedTools` (`Read,Glob,Grep,Write,Bash(python3 *),Bash(node *),Bash(npx playwright *)` for Explorer; `Bash(python3 *),Bash(gh issue *)` for Judge) and `--max-budget-usd` caps; fails loudly if any file outside `.discovery/state/` is modified.
 
 ## 2. Codex CLI (`codex`)
 ```bash

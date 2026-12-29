@@ -43,7 +43,9 @@
    - Write failing tests first, apply bounded fixes without scope growth, run fast local checks, commit, push reviewer branch, and report `<fix_sha>`, `<reviewer_branch>`, and red-to-green proof per finding ID.
 3. **Idle Task Thread Fast-Forward (Zero Code Edits):**
    - Verify remote PR `HEAD == <reviewed_sha>` still holds.
-   - `git fetch origin && git merge --ff-only origin/<reviewer_branch>` (note: `qa_merge_gate.py` explicitly allows `--ff-only` takeover sync!).
+   - Run as **two standalone commands** (required by `qa_merge_gate.py`'s no-chained-fetch rule):
+     1. `git fetch origin`
+     2. `git merge --ff-only origin/<reviewer_branch>` *(explicitly allowed on non-protected feature branches by `qa_merge_gate.py`)*
    - Verify local `HEAD == <fix_sha>` -> push PR branch -> post red-to-green answers by ID.
 4. **Stale-Head / Handoff Failure Recovery:** If remote PR `HEAD` diverged, fetch fails, or `--ff-only` fails -> **STOP immediately** (no merge commit, no force push), delete/orphan the Turn-2 branch, keep ownership with Task Thread, and notify Coordinator to re-sync from latest `HEAD`.
 5. **Cleanup & Independence:** Only after confirming the PR branch points to `<fix_sha>`, Coordinator cleans up the Round N reviewer worktree and spawns a **brand-new clean-context reviewer** for Round N+1. **A Turn-2 fixer NEVER approves its own commit.**

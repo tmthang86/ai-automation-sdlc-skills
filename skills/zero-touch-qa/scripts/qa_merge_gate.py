@@ -69,9 +69,9 @@ _GH_API_MERGE_RE = re.compile(r"(?:^|/)(?:pulls/[^/?]+/merge|merges)(?:$|\?)")
 _RAW_MERGE_HINT_RE = re.compile(r"\b(merge|pull|mergePullRequest)\b|/merges\b|/merge\b")
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _GIT_MERGE_ARG_OPTS = frozenset({"-m", "-F", "-s", "-X", "--strategy", "--strategy-option", "--into-name", "--cleanup"})
-_GIT_STATE_SUBCMDS = frozenset(
-    {"checkout", "switch", "reset", "symbolic-ref", "worktree", "fetch", "pull", "commit", "branch", "update-ref"}
-)
+_READONLY_CMDS = frozenset({"echo", "printf", "true", ":"})
+_GIT_READONLY_SUBCMDS = frozenset({"status", "diff", "log", "rev-parse", "show", "ls-files", "merge-base"})
+_GIT_ENV_TAINT_PREFIXES = ("GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_COMMON_DIR=")
 
 
 def _git_out(repo_root: Path, args: List[str]) -> str:
@@ -325,8 +325,8 @@ def _preprocess_shell_cmd(cmd: str) -> Tuple[str, List[str], bool]:
     return "".join(out), embedded, True
 
 
-def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool, bool]:
-    """Tokenize preprocessed shell command; returns (segments, ok, saw_subshell_parens)."""
+def _split_shell_segments(cleaned: str) -> Tuple[List[Tuple[str, List[str]]], bool, bool]:
+    """Tokenize preprocessed shell command; returns ([(prev_sep, tokens), ...], ok, saw_subshell_parens)."""
     try:
         lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|()<>\n")
         lexer.commenters = ""
@@ -336,8 +336,9 @@ def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool, bool]:
     except ValueError:
         return [], False, False
 
-    segments: List[List[str]] = []
+    segments: List[Tuple[str, List[str]]] = []
     cur: List[str] = []
+    prev_sep = ""
     saw_subshell = False
     i = 0
     n = len(tokens)
@@ -348,8 +349,9 @@ def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool, bool]:
             if "(" in tok or ")" in tok:
                 saw_subshell = True
             if cur:
-                segments.append(cur)
+                segments.append((prev_sep, cur))
                 cur = []
+            prev_sep = tok
             i += 1
             continue
         # Redirection operator (`>`, `>>`, `<`, `<<`, `<<<`, `>&`, `<&`, `&>`, `&>>`, `<>`)
@@ -371,13 +373,18 @@ def _split_shell_segments(cleaned: str) -> Tuple[List[List[str]], bool, bool]:
         cur.append(tok)
         i += 1
     if cur:
-        segments.append(cur)
+        segments.append((prev_sep, cur))
     return segments, True, saw_subshell
 
 
-def _unwrap_segment(seg: List[str]) -> List[str]:
-    """Strip shell keywords, env vars, and command wrappers (`env`, `command`, `sudo`, `timeout`, `nice`, `xargs`, etc.)."""
+def _unwrap_segment(seg: List[str]) -> Tuple[List[str], bool, bool]:
+    """Strip shell keywords, env vars, and wrappers.
+
+    Returns (unwrapped_tokens, ctx_tainted, unrecognised_wrapper_opt).
+    """
     out = list(seg)
+    tainted = False
+    unrecognised_opt = False
     changed = True
     while out and changed:
         changed = False
@@ -385,7 +392,9 @@ def _unwrap_segment(seg: List[str]) -> List[str]:
             out.pop(0)
             changed = True
         while out and "=" in out[0] and not out[0].startswith("-"):
-            out.pop(0)
+            assign = out.pop(0)
+            if assign.startswith(_GIT_ENV_TAINT_PREFIXES):
+                tainted = True
             changed = True
         if out and Path(out[0]).name in CMD_WRAPPERS:
             wrapper = Path(out.pop(0)).name
@@ -395,6 +404,10 @@ def _unwrap_segment(seg: List[str]) -> List[str]:
                     flag = out.pop(0)
                     if flag in ("-k", "-s", "--kill-after", "--signal") and out:
                         out.pop(0)
+                    elif flag.startswith(("--kill-after=", "--signal=")) or flag in ("--preserve-status", "--foreground", "-v", "--verbose"):
+                        pass
+                    else:
+                        unrecognised_opt = True
                 if out:
                     out.pop(0)  # DURATION argument
             elif wrapper == "nice":
@@ -402,53 +415,128 @@ def _unwrap_segment(seg: List[str]) -> List[str]:
                     flag = out.pop(0)
                     if flag in ("-n", "--adjustment") and out:
                         out.pop(0)
+                    elif flag.startswith("--adjustment=") or (len(flag) > 1 and flag[1:].isdigit()):
+                        pass
+                    else:
+                        unrecognised_opt = True
             elif wrapper == "xargs":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
                     if flag in ("-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-J", "-R") and out:
                         out.pop(0)
+                    elif flag in ("-0", "-r", "-t", "-p", "-x", "--no-run-if-empty"):
+                        pass
+                    else:
+                        unrecognised_opt = True
             elif wrapper == "stdbuf":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
-                    if flag in ("-i", "-o", "-e") and out:
+                    if flag in ("-i", "-o", "-e", "--input", "--output", "--error") and out:
                         out.pop(0)
+                    elif flag.startswith(("-i", "-o", "-e", "--input=", "--output=", "--error=")):
+                        pass
+                    else:
+                        unrecognised_opt = True
             elif wrapper == "exec":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
+                    if flag == "--":
+                        break
                     if flag == "-a" and out:
                         out.pop(0)
+                    elif flag.startswith("-") and not flag.startswith("--") and set(flag[1:]) <= set("cla"):
+                        if "a" in flag[1:] and out:
+                            out.pop(0)
+                    else:
+                        unrecognised_opt = True
             elif wrapper == "env":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
-                    if flag in ("-u", "-C") and out:
+                    if flag == "--":
+                        break
+                    if flag in ("-C", "--chdir") and out:
                         out.pop(0)
-                    elif flag == "-S" and out:
+                        tainted = True
+                    elif flag.startswith("--chdir="):
+                        tainted = True
+                    elif flag in ("-u", "--unset") and out:
+                        out.pop(0)
+                    elif flag.startswith("--unset=") or flag in ("-i", "--ignore-environment", "-0", "--null", "-v", "--debug"):
+                        pass
+                    elif flag in ("-S", "--split-string") and out:
                         raw_s = out.pop(0)
                         try:
                             out = shlex.split(raw_s) + out
                         except ValueError:
-                            out = [raw_s] + out
+                            unrecognised_opt = True
+                    elif flag.startswith("--split-string="):
+                        raw_s = flag.split("=", 1)[1]
+                        try:
+                            out = shlex.split(raw_s) + out
+                        except ValueError:
+                            unrecognised_opt = True
+                    elif flag.startswith("-S") and len(flag) > 2:
+                        try:
+                            out = shlex.split(flag[2:]) + out
+                        except ValueError:
+                            unrecognised_opt = True
+                    elif flag.startswith("-") and not flag.startswith("--") and flag.endswith("S") and set(flag[1:-1]) <= set("iv0") and out:
+                        raw_s = out.pop(0)
+                        try:
+                            out = shlex.split(raw_s) + out
+                        except ValueError:
+                            unrecognised_opt = True
+                    else:
+                        unrecognised_opt = True
                 while out and "=" in out[0] and not out[0].startswith("-"):
-                    out.pop(0)
-            else:
+                    assign = out.pop(0)
+                    if assign.startswith(_GIT_ENV_TAINT_PREFIXES):
+                        tainted = True
+            elif wrapper == "sudo":
                 while out and out[0].startswith("-"):
                     flag = out.pop(0)
-                    if wrapper == "sudo" and flag in ("-u", "-g", "-C") and out:
+                    if flag == "--":
+                        break
+                    if flag in ("-u", "-g", "-C", "-D") and out:
+                        if flag == "-D":
+                            tainted = True
                         out.pop(0)
+                    elif flag in ("-E", "-n", "-H", "-P", "-S", "-k", "-K", "-v"):
+                        pass
+                    else:
+                        unrecognised_opt = True
                 while out and "=" in out[0] and not out[0].startswith("-"):
-                    out.pop(0)
-    return out
+                    assign = out.pop(0)
+                    if assign.startswith(_GIT_ENV_TAINT_PREFIXES):
+                        tainted = True
+            else:
+                # command / nohup / time
+                while out and out[0].startswith("-"):
+                    flag = out.pop(0)
+                    if flag == "--":
+                        break
+                    if flag not in ("-p", "-v", "-V"):
+                        unrecognised_opt = True
+                while out and "=" in out[0] and not out[0].startswith("-"):
+                    assign = out.pop(0)
+                    if assign.startswith(_GIT_ENV_TAINT_PREFIXES):
+                        tainted = True
+    return out, tainted, unrecognised_opt
 
 
 def _parse_git_prefix(rest: List[str]) -> Tuple[Optional[str], str, List[str], bool]:
-    """Parse `git [global opts] <subcmd> [args...]`; returns (target_dir, subcmd, sub_args, has_dynamic_ctx)."""
+    """Parse `git [global opts] <subcmd> [args...]`; accumulates repeated `-C` dirs in order."""
     target_dir: Optional[str] = None
     dynamic_ctx = False
     i = 0
     while i < len(rest):
         tok = rest[i]
         if tok == "-C" and i + 1 < len(rest):
-            target_dir = rest[i + 1]
+            d = rest[i + 1]
+            if target_dir is None or os.path.isabs(d):
+                target_dir = d
+            else:
+                target_dir = os.path.normpath(os.path.join(target_dir, d))
             i += 2
         elif tok in ("--git-dir", "--work-tree", "--namespace") and i + 1 < len(rest):
             dynamic_ctx = True
@@ -466,7 +554,7 @@ def _parse_git_prefix(rest: List[str]) -> Tuple[Optional[str], str, List[str], b
 
 
 def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]:
-    """Return EVERY real merge operation found in `cmd` with cross-segment branch/dir context."""
+    """Return EVERY real merge operation found in `cmd` with strict allowlist cross-segment tainting."""
     if _depth > 4:
         return [{"kind": "unparseable_merge", "reason": "Nested shell recursion depth exceeded"}]
 
@@ -477,7 +565,7 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
         return []
 
     merges: List[Dict[str, Any]] = []
-    # First inspect every extracted `$(...)` and backtick substitution — never allow merge exemptions inside substitutions!
+    # First inspect every extracted `$(...)`, `<(...)`, and backtick substitution — never allow exemptions!
     for sub in embedded_cmds:
         for sub_m in inspect_merge_commands(sub, _depth=_depth + 1):
             sub_m["context_tainted"] = True
@@ -489,25 +577,33 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
             merges.append({"kind": "unparseable_merge", "reason": "Shell parse error on command containing merge token"})
         return merges
 
-    # Fail-closed cross-segment context rule (Opus P1-1, P1-2, P2-1):
-    # Whenever ANY preceding segment changes directory, invokes a subshell/nested shell, or runs
-    # a branch/ref-mutating git command (`checkout`, `switch`, `fetch`, `pull`, `reset`, etc.),
-    # set `context_tainted = True` so NO merge exemptions or stale-ref guesses are ever granted!
+    # Strict allowlist rule (Opus R5 P2-2 / P2-3):
+    # ONLY read-only commands (`echo`, `printf`, `true`, `:`, `git status/diff/log/rev-parse/...`) leave
+    # context untainted; `git fetch` sets `prior_fetch_only` (allowing pinned 40-char SHAs ONLY);
+    # EVERY OTHER preceding segment (including `git co`, `git commit`, `git rebase`, `git pull`, `builtin cd`,
+    # `export GIT_DIR=...`, subshells, etc.) taints subsequent merges fail-closed!
     context_tainted = saw_subshell
-    prior_ref_mutation = False
+    prior_fetch_only = False
 
-    for seg_idx, raw_seg in enumerate(segments):
-        seg = _unwrap_segment(raw_seg)
+    for prev_sep, raw_seg in segments:
+        seg, wrap_tainted, unrec_opt = _unwrap_segment(raw_seg)
+        if unrec_opt and _RAW_MERGE_HINT_RE.search(cmd):
+            merges.append(
+                {
+                    "kind": "unparseable_merge",
+                    "reason": "Unrecognised wrapper option on command containing merge-like token (fail-closed)",
+                }
+            )
+            context_tainted = True
+            continue
         if not seg:
+            if wrap_tainted:
+                context_tainted = True
             continue
         exe = Path(seg[0]).name
         rest = seg[1:]
 
-        if exe in ("cd", "pushd", "popd"):
-            context_tainted = True
-            continue
-
-        # Unwrap `eval '...'` recursively AND taint subsequent segments (inner eval may switch branch/dir!)
+        # Unwrap `eval '...'` recursively AND taint subsequent segments!
         if exe == "eval" and rest:
             sub_m = inspect_merge_commands(" ".join(rest), _depth=_depth + 1)
             for m in sub_m:
@@ -516,7 +612,7 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
             context_tainted = True
             continue
 
-        # Unwrap `bash -c '...'`, `bash <<< '...'`, or `echo "..." | bash` AND taint subsequent segments!
+        # Unwrap `bash -c '...'`, `bash <<< '...'`, or ONLY genuinely piped `... | bash`!
         if exe in SUBSHELL_BINS:
             unwrapped_any = False
             i = 0
@@ -539,11 +635,11 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                         unwrapped_any = True
                     break
                 i += 1
-            if not unwrapped_any and seg_idx > 0 and _RAW_MERGE_HINT_RE.search(cmd):
+            if not unwrapped_any and prev_sep in ("|", "|&") and _RAW_MERGE_HINT_RE.search(cmd):
                 merges.append(
                     {
                         "kind": "unparseable_merge",
-                        "reason": f"Piped/scripted shell invocation ({exe}) with merge-like command cannot be statically verified",
+                        "reason": f"Piped shell invocation (| {exe}) with merge-like command cannot be statically verified",
                     }
                 )
             context_tainted = True
@@ -551,24 +647,29 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
 
         if exe == "git":
             target_dir, subcmd, sub_args, dyn_ctx = _parse_git_prefix(rest)
-            if dyn_ctx:
-                context_tainted = True
+            seg_tainted = context_tainted or wrap_tainted or dyn_ctx
 
-            # Any branch/ref/index-mutating git subcommand before a merge taints subsequent segments!
-            if subcmd in _GIT_STATE_SUBCMDS:
-                if subcmd == "pull":
-                    merges.append(
-                        {
-                            "kind": "git_pull",
-                            "repo_dir": target_dir,
-                            "context_tainted": context_tainted or dyn_ctx,
-                            "args": sub_args,
-                        }
-                    )
-                elif subcmd in ("fetch", "commit", "branch", "update-ref"):
-                    prior_ref_mutation = True
-                else:
+            if subcmd in _GIT_READONLY_SUBCMDS:
+                if wrap_tainted or dyn_ctx:
                     context_tainted = True
+                continue
+
+            if subcmd == "fetch":
+                prior_fetch_only = True
+                if wrap_tainted or dyn_ctx:
+                    context_tainted = True
+                continue
+
+            if subcmd == "pull":
+                merges.append(
+                    {
+                        "kind": "git_pull",
+                        "repo_dir": target_dir,
+                        "context_tainted": seg_tainted,
+                        "args": sub_args,
+                    }
+                )
+                context_tainted = True
                 continue
 
             if subcmd == "merge":
@@ -576,6 +677,7 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                 refs: List[str] = []
                 after_dashdash = False
                 is_abort_or_quit = False
+                is_continue = False
                 j = 0
                 while j < len(sub_args):
                     a = sub_args[j]
@@ -588,6 +690,9 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                         j += 1
                     elif a in ("--abort", "--quit"):
                         is_abort_or_quit = True
+                        j += 1
+                    elif a == "--continue":
+                        is_continue = True
                         j += 1
                     elif a == "--ff-only":
                         ff_mode = "ff-only"
@@ -608,19 +713,25 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
 
                 if is_abort_or_quit:
                     continue
-                # If a prior ref-mutating command (`git fetch`, etc.) ran in the same command,
-                # require a pinned 40-char commit SHA (otherwise remote refs could move before merge!).
-                ref_tainted = prior_ref_mutation and not (len(refs) == 1 and bool(_FULL_SHA_RE.match(refs[0])))
+                # Pinned 40-char SHA exemption applies ONLY to `git fetch` (NEVER to `git commit` or arbitrary commands!)
+                ref_tainted = prior_fetch_only and not (len(refs) == 1 and bool(_FULL_SHA_RE.match(refs[0])))
                 merges.append(
                     {
                         "kind": "git_merge",
                         "repo_dir": target_dir,
-                        "context_tainted": context_tainted or dyn_ctx or ref_tainted,
-                        "ref_tainted": ref_tainted,
+                        "context_tainted": seg_tainted or ref_tainted,
+                        "ref_tainted": ref_tainted and not seg_tainted,
+                        "is_continue": is_continue,
                         "ff_mode": ff_mode,
                         "refs": refs,
                     }
                 )
+                context_tainted = True
+                continue
+
+            # ANY other git subcommand (`checkout`, `switch`, `co`, `commit`, `rebase`, `cherry-pick`, etc.) taints!
+            context_tainted = True
+            continue
 
         elif exe == "gh":
             gh_repo: Optional[str] = None
@@ -686,17 +797,28 @@ def inspect_merge_commands(cmd: str, *, _depth: int = 0) -> List[Dict[str, Any]]
                         {
                             "kind": "gh_pr_merge",
                             "repo_dir": None,
-                            "context_tainted": context_tainted,
+                            "context_tainted": context_tainted or wrap_tainted,
                             "gh_repo": gh_repo,
                             "pr_ref": pr_ref,
                             "match_head_commit": match_head,
                         }
                     )
+                    context_tainted = True
+                    continue
 
             elif len(gh_rest) >= 2 and gh_rest[0] == "api":
                 joined_api = " ".join(gh_rest[1:])
                 if any(_GH_API_MERGE_RE.search(t) for t in gh_rest[1:]) or "mergePullRequest" in joined_api:
                     merges.append({"kind": "gh_api_merge", "raw": joined_api[:120]})
+                    context_tainted = True
+                    continue
+
+            context_tainted = True
+            continue
+
+        # Read-only harmless prefixes leave context clean; everything else taints subsequent merges!
+        if exe not in _READONLY_CMDS or wrap_tainted:
+            context_tainted = True
 
     return merges
 
@@ -1287,8 +1409,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     refs = m.get("refs") or []
                     ff_mode = m.get("ff_mode", "default")
 
-                    # Allow Lean SDLC Round 2+ Takeover `--ff-only` ONLY on non-protected branches!
-                    if ff_mode == "ff-only" and cur_branch and cur_branch not in PROTECTED_BRANCHES:
+                    # Allow Lean SDLC Round 2+ Takeover `--ff-only` and `--continue` ONLY on non-protected branches!
+                    if (ff_mode == "ff-only" or m.get("is_continue")) and cur_branch and cur_branch not in PROTECTED_BRANCHES:
                         continue
                     # Allow Lean SDLC post-wave sync merging main/master into a non-protected feature branch!
                     if (
